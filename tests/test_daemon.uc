@@ -645,6 +645,35 @@ eq(hw_timers[2].cancelled, true, 'reset fallback: a newer request replaces the o
 rd.stop_local();
 eq(hw_timers[3].cancelled, true, 'reset fallback: cancelled when the daemon stops');
 
+// a modem a firmware reset strands (hwops.firmware_reset_strands): a pulse
+// reboots the firmware just as AT+CFUN=1,1 does, so no line at all — its
+// backend answers the reset with a radio cycle
+{
+	let n0 = length(hw_timers);
+	rd.modems = { m0: { ...mk_entry({}, true),
+		bus: { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'bus' ] } } };
+	rd.modem_reset('m0', (err, res) => eq([ res.action, res.fallback_gpio ], [ 'backend', null ],
+		'reset t7xx: soft reset, no line fallback armed'));
+	eq(length(hw_timers), n0, 'reset t7xx: ...and no timer either');
+
+	// ...nor on the error paths: a refused radio cycle stays refused
+	let p0 = length(pulses);
+	let t7bus = { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'bus' ] };
+	rd.modems = { m0: { ...mk_entry({}, true, true), bus: t7bus } };
+	rd.modem_reset('m0', (err, res) => eq(err?.error, 'timeout',
+		'reset t7xx: a failed soft reset is reported, not pulsed over'));
+	rd.modems = { m0: { ...mk_entry({}, false), bus: t7bus } };
+	rd.modem_reset('m0', (err, res) => eq(err?.error, 'unsupported_on_backend',
+		'reset t7xx: no soft reset at all -> unsupported, not a pulse'));
+	eq(length(pulses), p0, 'reset t7xx: the line is never pulsed');
+
+	// the backend's own name for what it did reaches the caller
+	rd.modems = { m0: { cfg: {}, bus: t7bus, modem: { stop: () => null,
+		reset: (cb) => cb(null, { resetting: false, action: 'radio_cycle', note: 'n' }) } } };
+	rd.modem_reset('m0', (err, res) => eq([ res.action, res.resetting ], [ 'radio_cycle', false ],
+		'reset t7xx: the answer is the radio cycle, not "backend"'));
+}
+
 // a REFUSED soft reset: the line at once
 rd.modems = { m0: mk_entry({}, true, true) };
 rd.modem_reset('m0', (err, res) => {
@@ -1668,6 +1697,77 @@ uloop.timer(900, () => {
 });
 
 uloop.run();
+// --- option mcc/mnc on a modem whose init does not write it ------------------
+// The QMI init sets the manual PLMN itself; MBIM and NCM never did — an
+// FM350-GL configured for 262/01 stayed automatic on 262/02 (2026-12-01). The
+// first registration takes it through the network selection (here its AT
+// path, whose read-back guard decides), once per modem object.
+(() => {
+	let sent = [], hook = null, refuse = false;
+	let mk = (proto) => {
+		let fake = {
+			modem: { create: (o) => {
+				hook = o.deps.on_event;
+				return { id: o.id, state: 'READY', config: o.config, protocol: proto,
+				         start: () => null, stop: () => null, note_connect_success: () => null,
+				         with_nas: (cb) => cb(null),
+				         at: { send: (cmd, cb) => {
+					push(sent, cmd);
+					if (refuse && index(cmd, 'AT+COPS=1') == 0)
+						return cb({ error: 'ERROR' }, null);
+					cb(null, { lines: (cmd == 'AT+COPS?') ? [ '+COPS: 0,2,"26202",7' ] : [] });
+				} } };
+			} },
+			context: { create: (o) => ({ state: 'IDLE', name: o.name, modem: o.modem, config: o.config,
+			                             down: (cb) => cb ? cb() : null, modem_event: () => null }) },
+		};
+		let d = daemon_mod.create({ timing: TIMING, deps: { log: () => null,
+			load_qmi: () => fake, load_mbim: () => fake } });
+
+		d.apply_config(config.parse({ network: {
+			m0: { '.type': 'wwand_modem', device: '/dev/mock0', protocol: proto, mcc: '262', mnc: '01' },
+		} }));
+		return d;
+	};
+
+	let d = mk('mbim');
+	sent = [];
+	hook(d.modems.m0.modem, 'registered', {});
+	ok(index(sent, 'AT+COPS=1,2,"26201"') >= 0, 'cfg plmn: an MBIM modem gets the configured PLMN, MNC width kept');
+	let n = length(filter(sent, (c) => index(c, 'AT+COPS=1') == 0));
+	hook(d.modems.m0.modem, 'registered', {});
+	eq(length(filter(sent, (c) => index(c, 'AT+COPS=1') == 0)), n,
+		'cfg plmn: ...once per modem, not at every registration');
+
+	// another card starts the selection over: the FM350 came back in
+	// automatic selection after a slot switch (2026-12-02), so the next
+	// registration applies the configured PLMN again
+	hook(d.modems.m0.modem, 'sim_refresh', { iccid: '8988228000019215531', imsi: '901405004427899' });
+	hook(d.modems.m0.modem, 'sim_refresh', { iccid: '8948010020000000001', imsi: '260010000000001' });
+	hook(d.modems.m0.modem, 'registered', {});
+	eq(length(filter(sent, (c) => index(c, 'AT+COPS=1') == 0)), n + 1,
+		'cfg plmn: ...and again after a card change');
+	d.shutdown();
+
+	d = mk('qmi');
+	sent = [];
+	hook(d.modems.m0.modem, 'registered', {});
+	eq(filter(sent, (c) => index(c, 'COPS') >= 0), [], 'cfg plmn: a QMI modem is left to its own init');
+	d.shutdown();
+
+	// a selection the modem refuses is tried at the next registration, but
+	// not forever: each try is a re-registration
+	refuse = true;
+	d = mk('mbim');
+	sent = [];
+	for (let i = 0; i < 5; i++)
+		hook(d.modems.m0.modem, 'registered', {});
+	eq(length(filter(sent, (c) => index(c, 'AT+COPS=1') == 0)), 3,
+		'cfg plmn: a refused selection is tried at most three times per modem');
+	d.shutdown();
+	refuse = false;
+})();
+
 // --- a held modem is not dialled, parked or not; one that cannot be held says so
 // After a non-destructive restart the modem registers again and the still-up
 // interface is ADOPTED — through retry_activate, which knew nothing of the
@@ -1752,6 +1852,56 @@ uloop.run();
 	why = null;
 	eq(d.status().modems.m0.radio_hold_error, null, 'unholdable: nothing to report once nothing holds it');
 	d.shutdown();
+})();
+
+// --- deps.retry_sim / deps.reader_card: the plugin hooks around a reader card -
+// The two deps a card-serving plugin needs: resume a modem that stopped for
+// want of the card once the plugin made it usable (its PIN was entered), and
+// publish that card's identity — the modem's own reads cannot see it (it
+// never appears in its UIM slots), sim.uc adopts the published one instead.
+(() => {
+	let pd = null, resumed = 0;
+	let fake = {
+		modem: { create: (o) => ({
+			id: o.id, state: 'SIM_BLOCKED', config: o.config,
+			retry_sim: () => { resumed++; return true; },
+			start: () => null, stop: () => null,
+		}) },
+		context: { create: (o) => ({ state: 'IDLE', name: o.name, modem: o.modem, config: o.config,
+		                             down: (cb) => cb ? cb() : null, status: () => ({ state: 'IDLE' }) }) },
+	};
+	let d = daemon_mod.create({ timing: TIMING, deps: { log: () => null, load_qmi: () => fake,
+		giveups_file: '/tmp/test-giveups-pincard.json', admin_downs_file: '/tmp/test-admin-pincard.json',
+		plugins: [ { name: 'cap', options: [], mod: { create: (dd) => { pd = dd; return {}; } } } ] } });
+
+	d.apply_config(config.parse({ network: {
+		m0:  { '.type': 'wwand_modem', device: '/dev/mock0', protocol: 'qmi' },
+		wan: { '.type': 'interface', proto: 'wwand', modem: 'm0', device: 'l3a' },
+	} }));
+	d.esim_guard('m0', 'enable');   // loads the plugins
+	let m = d.modems.m0.modem;
+
+	ok(type(pd?.retry_sim) == 'function', 'retry_sim: a plugin dep');
+	ok(type(pd?.reader_card) == 'function', 'reader_card: a plugin dep');
+
+	eq(pd.retry_sim('m0'), true, 'retry_sim: the modem resumed from its SIM step');
+	eq(resumed, 1, 'retry_sim: ...by its own retry_sim, the backends\'');
+	eq(pd.retry_sim('m9'), false, 'retry_sim: no such modem -> false');
+
+	delete m.retry_sim;
+	eq(pd.retry_sim('m0'), false, 'retry_sim: a backend without it (NCM) -> false, not a crash');
+
+	eq(pd.reader_card('m0', { iccid: 8944, imsi: null }), true, 'reader_card: published for a modem of ours');
+	eq(m.reader_card, { iccid: '8944', imsi: null }, 'reader_card: ...normalized onto the modem object sim.uc reads');
+	pd.reader_card('m0', { imsi: '204083209110281' });
+	eq(m.reader_card, { iccid: null, imsi: '204083209110281' }, 'reader_card: a partial identity, null where unknown');
+	eq(pd.reader_card('m9', { iccid: '8944' }), false, 'reader_card: no such modem -> false');
+	pd.reader_card('m0', null);
+	eq(m.reader_card, null, 'reader_card: withdrawn when the session ends');
+
+	d.shutdown();
+	unlink('/tmp/test-giveups-pincard.json');
+	unlink('/tmp/test-admin-pincard.json');
 })();
 
 // --- option lowpower: park the radio when nothing on this modem is up --------
@@ -2491,6 +2641,141 @@ uloop.run();
 	d.shutdown?.();
 }
 
+// --- a modem a firmware reset would strand is told so at creation ----------------
+//
+// mtk_t7xx without an ACPI _RST never brings the FM350-GL back from a firmware
+// reset (J3455 box, 2026-11-30). The bus read at bind decides it
+// (hwops.firmware_reset_strands), and the backend gets the reason, which turns
+// its reset into a radio cycle (test_modem_mbim "strands: …").
+{
+	let bus = { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'bus' ] };
+	let made = [];
+	let parsed = config.parse({ network: {
+		m0: { '.type': 'wwand_modem', device: '/dev/wwan0mbim0' },
+	} });
+	let mk = () => daemon_mod.create({
+		timing: { sync_retry: 1, settle: 1, sim_settle: 1, card_poll: 1,
+		          reg_timeout: 500, backoff_min: 40, backoff_max: 60 },
+		deps: {
+			log: () => null,
+			load_mbim: () => ({
+				modem: { create: (o) => { push(made, o.reset_strands);
+					return { id: 'm0', start: () => null, stop: () => null,
+						note_connect_success: () => null, note_connect_failure: () => null,
+						datapath: {} }; } },
+				context: { create: (o) => ({ state: 'IDLE', config: o.config, modem: o.modem,
+					modem_event: () => null }) },
+			}),
+			load_qmi: () => null,
+			emit_event: () => null, kick_interface: () => null,
+			renew_interface: () => null, down_interface: () => null,
+			iface_status: (i, cb) => cb({ up: false }),
+			datapath_fx: null, read_config: () => parsed,
+			resolve_control: () => ({ device: '/dev/wwan0mbim0', protocol: 'mbim',
+				driver: 'mhi_wwan_mbim', netdev: 'wwan0' }),
+			resolve_netdev: () => 'wwan0',
+			learn_device: () => null, learn_modem_path: () => null,
+			bus_of: (dev) => bus,
+		},
+	});
+
+	let d = mk();
+	d.apply_config(parsed);
+	eq(d.modems.m0.bus?.bdf, '0000:04:00.0', 'strands: the bus is recorded at bind');
+	ok(index(made[0] ?? '', 'no ACPI _RST') >= 0, 'strands: a t7xx without ACPI _RST gets the reason');
+	eq(d.status().modems.m0.bus?.driver, 'mtk_t7xx', 'strands: status shows the bus');
+	d.shutdown?.();
+
+	for (let b in [ { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'acpi', 'bus' ] },
+	                { bus: 'pci', bdf: '0000:01:00.0', driver: 'mhi-pci-generic', reset_method: [ 'bus' ] },
+	                { bus: 'usb', path: '1-1' } ]) {
+		bus = b; made = [];
+		d = mk();
+		d.apply_config(parsed);
+		eq(made, [ null ], sprintf('strands: %s %s keeps its firmware reset', b.bus, b.driver ?? ''));
+		d.shutdown?.();
+	}
+}
+
+// --- modem_sim_auth: validated here, run by the modem's backend ----------------
+{
+	let calls = [];
+	let d = daemon_mod.create({ timing: TIMING, deps: { log: () => null } });
+	let R = '00112233445566778899AABBCCDDEEFF', A = 'ffeeddccbbaa99887766554433221100';
+	let got = null;
+
+	d.modems = { m0: { cfg: {}, modem: { stop: () => null,
+		sim_auth: (r, a, nn, cb) => { push(calls, [ r, a, nn ]); cb(null, { res: 'aa' }); } } },
+	             m1: { cfg: {}, modem: { stop: () => null } } };
+
+	d.modem_sim_auth('m0', { rand: R, autn: A }, (e, r) => got = e ?? r);
+	eq([ got, calls[0] ], [ { res: 'aa' }, [ lc(R), A, null ] ], 'sim_auth: AKA by default, hex normalised');
+
+	d.modem_sim_auth('m0', { type: 'akap', rand: R, autn: A, network_name: 'WLAN' }, (e, r) => got = e ?? r);
+	eq(calls[1][2], 'WLAN', "sim_auth: AKA' passes the network name");
+
+	for (let bad in [ { rand: 'zz', autn: A }, { rand: R }, { rand: R + '00', autn: A } ]) {
+		d.modem_sim_auth('m0', bad, (e, r) => got = e ?? r);
+		eq(got.error, 'invalid_challenge', sprintf('sim_auth: refused %J', bad));
+	}
+	d.modem_sim_auth('m0', { type: 'akap', rand: R, autn: A }, (e, r) => got = e ?? r);
+	eq(got.error, 'invalid_network_name', "sim_auth: AKA' without a network name is refused");
+	d.modem_sim_auth('m0', { type: 'gsm', rand: R, autn: A }, (e, r) => got = e ?? r);
+	eq(got.error, 'invalid_type', 'sim_auth: an unknown type is refused');
+	d.modem_sim_auth('m1', { rand: R, autn: A }, (e, r) => got = e ?? r);
+	eq(got.error, 'unsupported_on_backend', 'sim_auth: a backend without it says so');
+	eq(length(calls), 2, 'sim_auth: nothing refused reached the modem');
+}
+
+// --- modem_usb_profile: printable text through, the answer back --------------
+{
+	let sent = [];
+	let d = daemon_mod.create({ timing: TIMING, deps: { log: () => null } });
+	let got = null;
+
+	d.modems = { m0: { cfg: {}, modem: { stop: () => null,
+		usb_profile: (t, cb) => { push(sent, t); cb(null, 'OK'); } } },
+	             m1: { cfg: {}, modem: { stop: () => null } } };
+
+	d.modem_usb_profile('m0', 'AT+X?', (e, r) => got = e ?? r);
+	eq([ got, sent ], [ { response: 'OK' }, [ 'AT+X?' ] ], 'usb profile: the text goes through, the answer comes back');
+
+	for (let bad in [ '', 'AT\r\nX', 12, sprintf('%0300d', 0) ]) {
+		d.modem_usb_profile('m0', bad, (e, r) => got = e ?? r);
+		eq(got.error, 'invalid_command', sprintf('usb profile: refused %J', bad));
+	}
+	d.modem_usb_profile('m1', 'AT+X?', (e, r) => got = e ?? r);
+	eq(got.error, 'unsupported_on_backend', 'usb profile: a backend without it says so');
+	eq(length(sent), 1, 'usb profile: nothing refused reached the modem');
+}
+
+// --- host_shutdown: every modem that can hear it, bounded --------------------
+{
+	let timers = [];
+	let d = daemon_mod.create({ timing: TIMING, deps: { log: () => null,
+		hw_timer: (ms, fn) => { let t = { ms: ms, fn: fn }; t.cancel = () => t.cancelled = true; push(timers, t); return t; } } });
+	let later = null, got = null;
+
+	d.modems = {
+		a: { cfg: {}, modem: { stop: () => null, host_shutdown: (cb) => cb(null, { notified: true }) } },
+		b: { cfg: {}, modem: { stop: () => null, host_shutdown: (cb) => later = cb } },
+		c: { cfg: {}, modem: { stop: () => null } },
+	};
+	d.host_shutdown((e, r) => got = r);
+	eq(got, null, 'host shutdown: waits for a modem still answering');
+	eq(timers[0]?.ms, 1500, 'host shutdown: ...for 1.5 s at most');
+	timers[0].fn();
+	eq(got, { modems: { a: { notified: true }, b: { notified: false, error: 'timeout' } } },
+		'host shutdown: a modem that does not answer is reported, not waited on; one without the service is not asked');
+	later(null, { notified: true });
+	eq(got.modems.b.error, 'timeout', 'host shutdown: a late answer does not answer twice');
+
+	d.modems = {};
+	got = null;
+	d.host_shutdown((e, r) => got = r);
+	eq(got, { modems: {} }, 'host shutdown: no modem, an immediate answer');
+}
+
 // --- a rebuild keeps the plugin options ------------------------------------------
 //
 // `ext` (plugins.uc) is stamped by reload only. start_modem rebuilds the entry
@@ -2577,6 +2862,7 @@ uloop.run();
 	// when it refuses AT+CGMI/CGMM after a re-enumeration (wwand#32)
 	d.modems.m0._ident = { manufacturer: 'Fibocom Wireless Inc.', model: 'FM350-GL',
 	                       imei: '353165094409590' };
+	d.modems.m0.bus = { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'bus' ] };
 
 	// it comes back mid-enumeration: the node is there, no driver bound yet.
 	// Driven through hotplug, which is how the real retry re-runs start_modem —
@@ -2596,6 +2882,8 @@ uloop.run();
 		'rebuild: the identity the hardware gave us survives the rebuild');
 	eq(d.modems.m0._ident?.imei, '353165094409590',
 		'rebuild: ...including the imei that cross-checks it');
+	eq(d.modems.m0.bus?.bdf, '0000:04:00.0',
+		'rebuild: ...and the bus read while the device was there');
 }
 
 // --- a modem that vanished must climb the ladder, not wait forever ------------
@@ -2632,6 +2920,7 @@ uloop.run();
 	// its own, and pulsing reset at second one would fight that
 	eq(v({ vanished: true, waiting_since: 950 }), null,
 		'vanish: 50s gone is too early to touch anything');
+
 
 	eq(v({ vanished: true, waiting_since: 880 }), 'reset',
 		'vanish: past the first threshold -> reset the modem');

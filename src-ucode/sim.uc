@@ -133,7 +133,7 @@ function watch_card_ready(modem, uim, on_ready)
 {
 	// THE WAITER LIVES ON THE CLIENT, and carries an owner token. A single
 	// modem-wide slot let two unlocks steal from each other: init calls
-	// sim.unlock (modem_init_qmi.uc:753) while the eSIM path schedules its own
+	// sim.unlock (modem_init_qmi.uc:754) while the eSIM path schedules its own
 	// (esim_bridge.uc:775), and nothing serialises them — the second overwrote
 	// the first, and whichever finished first cleared the OTHER's waiter.
 	let mine = {};
@@ -169,6 +169,24 @@ function unlock_uim(modem, cb, tries)
 	// the session ended under a retry (see poll_again)
 	if (!uim)
 		return cb({ error: 'modem_gone' });
+
+	// A CARD SERVED OVER A READER SESSION (deps.reader_card) is the card the
+	// modem runs on, whatever the UIM status says: it never appears in the
+	// UIM slots (RG502Q-EA, 2026-11-14), and an application the status does
+	// list is the LOCAL card's (RG502Q + Pixel SAP, 2026-11-05) — answering
+	// for it would send a VERIFY_PIN to the wrong card. So the unlock reports
+	// the published card without asking for the status at all, and the modem's own SIM
+	// manager handles it, including any PIN through its internal path: the
+	// core enters no PIN for a reader card, that is the plugin's. `_no_card`
+	// is set deliberately: the slot-local PLMN reads describe the local card.
+	if (modem.reader_card) {
+		modem._no_card = true;
+		return cb(null, {
+			status: 'ok (remote reader card)',
+			pin1_state: 3,
+			pin1_retries: null,
+		});
+	}
 
 	let pincode = effective_pincode(modem);
 	let settle = modem.timing?.sim_settle ?? 5000;
@@ -2476,6 +2494,15 @@ function at_digits(lines, min)
 export function read_iccid(modem, cb)
 {
 	let chain = [];
+
+	// A card served over a reader session never appears in the modem's UIM
+	// slots, its DMS cache or its AT layer — those describe the last LOCAL
+	// card (a stale local ICCID answered while the reader's card was active,
+	// RG502Q-EA, 2026-11-14). For a reader card the published identity is the
+	// only source, and an ICCID it does not know yet stays null rather than
+	// being filled in from the local card — the pair stays one card's.
+	if (modem.reader_card)
+		return cb(modem.reader_card.iccid ?? null);
 	if (modem.uim)
 		push(chain, (done) => read_ef(modem, EF_ICCID, (b) =>
 			done(b != null ? hexmod.bytes_to_iccid(b) : null)));
@@ -2532,7 +2559,19 @@ export function read_identity(modem, cb, opts)
 	let out = { imsi: null, iccid: null, msisdn: null };
 
 	let imsi_chain = [];
-	if (modem.uim)
+
+	// A CARD SERVED OVER A READER SESSION (deps.reader_card) never appears in
+	// the modem's UIM slots, its DMS cache or its AT layer: every modem-side
+	// read below describes the last LOCAL card. QMI keeps reporting that card
+	// — READY, down to its ICCID and IMSI — while the modem registers on the
+	// remote one (RG502Q + Pixel SAP, 2026-11-05; the stale local IMSI
+	// answered while the reader's card was active, RG502Q-EA, 2026-11-14).
+	// So for a reader card the published identity is the ONLY source, as in
+	// read_iccid: any modem-side read — even for a field not published yet —
+	// could pair the local card's IMSI with the reader card's ICCID.
+	if (modem.reader_card)
+		push(imsi_chain, (done) => done(modem.reader_card.imsi ?? null));
+	else if (modem.uim)
 		push(imsi_chain, (done) => read_ef(modem, EF_IMSI, (b) =>
 			done(b != null ? substr(swap_nibbles(b), 3) : null)));   // strip len+parity
 	// DMS GET_IMSI answers from the firmware's cache: right after a card
@@ -2542,10 +2581,11 @@ export function read_identity(modem, cb, opts)
 	// matches the old card's wwand_sim. opts.fresh leaves it out.
 	// ...unless there is no other way at all: a modem whose UIM cannot read
 	// EF_IMSI and that has no AT channel would otherwise have no IMSI.
-	if (modem.dms && (!opts?.fresh || !modem.at))
+	// Never for a reader card: the cache is the last LOCAL card's.
+	if (modem.dms && !modem.reader_card && (!opts?.fresh || !modem.at))
 		push(imsi_chain, (done) => modem.dms.request('GET_IMSI', {}, (e, d) =>
 			done((!e && length(d?.imsi ?? '')) ? d.imsi : null), { no_recovery: true }));
-	if (modem.at)
+	if (modem.at && !modem.reader_card)
 		push(imsi_chain, (done) => modem.at.send('AT+CIMI', (e, r) =>
 			done(e ? null : at_digits(r?.lines, 14))));
 
@@ -2555,7 +2595,9 @@ export function read_identity(modem, cb, opts)
 		read_iccid(modem, (iccid) => {
 			out.iccid = iccid;
 
-			if (!modem.dms)
+			// a reader card publishes no MSISDN, and DMS would give the
+			// local card's beside the reader card's IMSI and ICCID
+			if (!modem.dms || modem.reader_card)
 				return cb(out);
 
 			modem.dms.request('GET_MSISDN', {}, (err, data) => {

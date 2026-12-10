@@ -116,6 +116,136 @@ the usbnet short form HW-seen on the RG650E. Guarded in `tests/test_datapath`
 
 ---
 
+### A PCIe modem comes back by itself after `AT+CFUN=1,1`, like a USB one
+**Not on every board.** A USB modem leaves the bus when it reboots and
+enumerates again. A PCIe modem stays on the bus, and its driver has to bring the
+function back. `mtk_t7xx` (Fibocom FM350-GL) does that with an ACPI reset,
+`_RST` or `MRST._RST`, and on a desktop board with an M.2 adapter that fails: the
+driver logs `_RST method not found`, `t7xx_mode` stays `reset`, the `/dev/wwan0*`
+nodes stay and every write fails with ENODEV. And "just rescan it" is not the
+cure it looks like: a PCI remove + rescan brought the modem back in two of six
+tries (once at 60 s after the reboot, once at 108 s after an earlier rescan at
+10 s) and failed at 8+50 s, 71+113 s, 170 s and 176 s — the driver stuck in
+`reset` or the probe ending in `read poll timeout -110`. A bus reset and a
+driver rebind failed as well. Each failure left the modem lost until the box
+was power-cycled. So wwand's own reset paths do not reboot such a modem's
+firmware; its reset is a radio cycle. Raw AT/QMI commands stay unfiltered.
+`reset_method` in sysfs narrows the case down: it lists `acpi` exactly when the
+device has `_RST`, the method the driver's FLDR path calls. It cannot show
+`MRST._RST`, the PLDR path's.
+
+*Evidence:* `drivers/net/wwan/t7xx/t7xx_modem_ops.c:195-210` (FLDR/PLDR through
+ACPI), `drivers/pci/pci-acpi.c:960-966` (`acpi` = `_RST` present), linux
+6.18.55; HW-measured on an ASRock J3455M with an FM350-GL
+(81600.0000.00.29.23.06_GC, `reset_method` = `bus`), 2026-11-30. Handled by
+`hwops.firmware_reset_strands` and `modem_mbim` `self.reset`; guarded in
+`tests/test_modem_mbim` ("strands: …") and `tests/test_daemon`.
+
+### A PCIe modem listed on the bus can still be one wwand never sees
+
+When a slot is powered on while its card is already listed (the HP
+EliteBook 850 G7's WWAN power cycle with the EC driver in the kernel), the
+modem's driver probes it within milliseconds, before the card has booted:
+it reads all ones, fails (`mhi-pci-generic`: "BHI offset: 0xffffffff is out
+of range", "failed to prepare MHI controller", error -34) and leaves the
+function without a driver (T99W175, OpenWrt r0-6896c32 / 6.18.64,
+2026-12-03). No control port appears, so no hotplug reaches wwand, which
+waits for a modem that is on the bus. A remove and a rescan once the card
+is up probe it fine (up 6 s later there). wwand does exactly that for a
+cellular-class PCI function without a driver, three times at most
+(`hwops.uc` `pci_reprobe_tick`, `discovery.uc` `pci_unbound_modems`). It is
+not the firmware-reset case above: there `mtk_t7xx` stays bound, and a
+rescan rarely helped.
+
+### An MHI modem stuck in its bootloader comes back with a power cycle
+**Not on the HP EliteBook, and it needs no power cycle at all.** `mhi-pci-generic`
+powers a device up only from PBL or mission mode, never from SBL
+(`MHI_POWER_UP_CAPABLE`, `drivers/bus/mhi/host/internal.h:77`, 6.18.55). A PCI
+reset of the T99W175 there (the PCI core tries the slot's ACPI `_RST` first, and
+the driver's own recovery ends in `pci_try_reset_function()`) lets the modem
+reach SBL before the power-up 3 s later, which is refused ("SECONDARY
+BOOTLOADER is not a valid EE for power on"), and the modem stays in SBL: a
+remove and rescan, a driver bind minutes later and a warm reboot all find it
+there, and the EC power cycle of the slot (the board's `power_switch`) left it
+off the bus entirely. What brought it back, three times out of three: the MHI
+SoC reset request (bit 0 at BAR0 + 0xb0, `internal.h:15-16`) written while NO
+driver was bound, and a probe 60 s later, which found it in mission mode. The
+same SoC reset with the failed controller still bound (`/sys/bus/mhi/devices/mhi0/soc_reset`)
+ended in SBL again. wwand does this itself (`hwops.uc` `pci_reprobe_tick`: a
+bound function in SBL for 30 s is unbound; an unbound function that answers
+as MHI gets the SoC reset before the remove and rescan), and holds the vanished-modem
+power cycle off meanwhile (`hwops.uc` `pci_recovering`). An upstream patch that
+admits SBL as the starting state ("bus: mhi: host: allow SBL as initial EE",
+linux-arm-msm, 2023-05-30) was discussed but not merged.
+
+*Evidence:* T99W175 (105b:e0ab) on the HP EliteBook 850 G7, OpenWrt r0-22c74e2
+/ 6.18.66, 2026-12-04: `echo 1 > reset` → SBL in three runs; SoC reset bound →
+SBL; SoC reset unbound + bind after 60 s → "Power on setup success", MBIM up;
+wwand's own recovery: SBL at +0 s, released at +30 s, SoC reset, rescan at +90 s,
+both interfaces CONNECTED at +105 s, no power cycle.
+
+### A PCIe modem is switched off when the host shuts down
+**Only if the platform can switch it, and on OpenWrt x86 that may not be the
+case.** A USB modem loses its power with the port. A PCIe/M.2 modem is fed by
+the board, and what cuts it is the platform's ACPI power resource for the slot
+(`_OFF`), not the modem's driver: `mhi-pci-generic` only stops MHI and puts the
+function into D3hot on shutdown, and MBIM's MS Host Shutdown (which wwand's init
+script sends, `host_shutdown`) only tells the modem to save its state — the
+power stays on either way. On an HP EliteBook 850 G7 the WWAN power resource
+(`\_SB.PCI0.RP03.PXP_`) switches through the embedded controller, and OpenWrt's
+x86 kernel is built without the EC driver: its `_OFF` then skips its whole body,
+the EC bit that cuts the slot (EC RAM 0xEA bit 2) is never set, and the modem
+runs on through `reboot` and `poweroff`. A modem that hung stays hung until the
+EC itself is reset — on the EliteBook by holding the power button for 30 s.
+The cure is a kernel with `CONFIG_ACPI_EC=y`, not anything wwand can send.
+
+*Evidence:* `drivers/bus/mhi/host/pci_generic.c:1500-1504` (`mhi_pci_shutdown`),
+linux 6.18.55; `# CONFIG_ACPI_EC is not set` in OpenWrt's
+`target/linux/generic/config-6.18` with no x86 override, read 2026-11-14 on
+SNAPSHOT r38189; HW-measured on the EliteBook with a Foxconn T99W175 that day
+(EC region not registered, `PXP._ON`/`_OFF` without effect, the hung modem back
+only after the 30-s power-off), and the 30-s press needed again after
+shutdowns (user, 2026-12-03).
+
+### MBIM sessions are 802.1q VLANs on the modem's netdev
+**Only on `cdc_mbim`.** There the driver maps the VLAN id to the session id
+(`drivers/net/usb/cdc_mbim.c`), and wwand's `vlan` datapath builds on that.
+`mtk_t7xx` (FM350-GL) registers its netdevs `ARPHRD_NONE` and
+`NETIF_F_VLAN_CHALLENGED`, and 8021q refuses them before it looks at any id:
+`8021q: VLANs not supported on device` (`mhi_wwan_mbim` is `ARPHRD_RAWIP`, refused
+by the same check). Its sessions are links of their own, created under the wwan
+DEVICE (`IFLA_PARENT_DEV_NAME` + `IFLA_WWAN_LINK_ID`) — the `wwan` datapath. Two
+more traps follow: the parent of such a modem is not "the netdev on the device"
+once session links exist (it is link id 0), and the link id is the slot —
+`t7xx` overwrites it when a second link takes an id in use.
+`mhi_wwan_mbim` gets the same datapath, with one catch: its data-path
+session is the link id plus a per-controller base, 112 for three Foxconn
+SDX72 models (`mhi_wwan_mbim.c:98-105,567`, linux 6.18.55) — those stay on
+the old path until the offset is modelled; and its wwan device hangs on the
+MHI controller, whose IP_HW0_MBIM channel names the driver (`netlink.uc`
+`wwan_driver`, `wwan_session_ok`).
+
+*Evidence:* `net/8021q/vlan.c:133-136`, `drivers/net/wwan/t7xx/t7xx_netdev.c:235,251`,
+`drivers/net/wwan/wwan_core.c:915-1000`, `t7xx_netdev.c:297-303`, linux 6.18.55; HW-seen on an FM350-GL,
+2026-11-30 (VLAN ids 1 and 2 refused; a `type wwan linkid 1` link created).
+Guarded in `tests/test_datapath` ("wwan: …").
+
+### An MBIM modem scans for networks over MBIM
+**Not while it is connected, and it may not need to.** `VISIBLE_PROVIDERS` is
+allowed to answer `Busy` whenever a PDP context is active (Microsoft,
+oid-wwan-visible-providers), and a Fibocom FM350-GL does, at once, for the
+full and the restricted scan alike. Idle, its MBIM scan took 266 s — past
+Microsoft's 200 s worst case — while `AT+COPS=?` answered in 55 s during a live
+connection. ModemManager scans over AT first for the same reason and uses MBIM
+only without an AT port (mm-broadband-modem-mbim.c, main 2c0ecd7). And a
+`modem_mbim_raw` experiment cannot settle it: that path stops at 120 s, and an
+MBIM answer after the timeout is dropped without a log line
+(`mbim_client.uc` on_message).
+
+*Evidence:* windows-driver-docs 7fd40ad (oid-wwan-visible-providers,
+mb-miniport-driver-performance-requirements); HW-measured on the J3455 box,
+FM350-GL 81600.0000.00.29.23.06_GC, 2026-12-01.
+
 ### A client id is enough to tell QMI clients apart
 **Not on QRTR.** Over QMUX the client id is in every frame. Over QRTR there is
 no QMUX header: a service tells its clients apart by the SOURCE (node, port) of

@@ -20,6 +20,7 @@ import * as backend from 'wwand.backend';
 import * as qmi_backend from 'wwand.qmi_backend';
 import * as modem_common from 'wwand.modem_common';
 import * as modem_quirks from 'wwand.modem_quirks';
+import * as config_check from 'wwand.config_check';
 import * as atcmd from 'wwand.atcmd';
 import * as datapath_qmi from 'wwand.modem_datapath_qmi';
 import * as nasmod from 'wwand.codec.schema.nas';
@@ -338,7 +339,7 @@ export function install(self, o)
 		// and then destroys the clients, which delivers `cancelled` to the AT
 		// command in flight — so this callback can arrive AFTER the modem is
 		// gone, and next() would drive the init chain over a dead instance.
-		// Same trap as modem.uc:195.
+		// Same trap as modem.uc:197.
 		let resume = (why) => {
 			if (resumed || self._gen != gen)
 				return;
@@ -354,7 +355,7 @@ export function install(self, o)
 				why, join('; ', reasons)));
 
 			// Deliberately NOT cleared on a later init pass. The object is
-			// created once per device attach (daemon.uc:3792), so a modem that
+			// created once per device attach (daemon.uc:3908), so a modem that
 			// really did reset comes back as a NEW instance with no debt — and
 			// a re-init of THIS instance means it did not, so the debt still
 			// holds. Deduplicated because a re-init re-derives the same reason
@@ -769,6 +770,15 @@ export function install(self, o)
 				// card present but unusable — name the modem's own reason
 				// rather than reading EFs off a card that answers nothing.
 				if (err.reason == 'card_error') {
+					// With a reader card active the local slots report
+					// card_error — their view of a card that is not there
+					// (HW-observed RG502Q-EA, 2026-11-14): the reader session
+					// IS the card, so adopt its identity and continue.
+					if (self.reader_card) {
+						log('notice', 'sim: UIM reports card_error but a reader card is active — adopting reader identity');
+						return step_identity();
+					}
+
 					log('err', sprintf('SIM card not responding: %s%s',
 						err.card_error ?? 'unknown',
 						err.card_error_code == 3
@@ -909,6 +919,11 @@ export function install(self, o)
 					// batched: push a reason, step_apply_init_reset issues ONE
 					// reset at the end so the deferred values actually apply
 					push(self._init_resets, 'system selection preference');
+				} else if (args.acquisition_order != null) {
+					// checked against the read validate makes next (config_check
+					// rat_order_learn) — not on a deferred firmware above, which
+					// holds the old order until its reset
+					self._rat_order_sent = args.acquisition_order;
 				}
 
 				step_apply_init_reset(step_validate);
@@ -937,6 +952,11 @@ export function install(self, o)
 					// reported by validate (config_check rat_order_warnings)
 					log('warn', sprintf('RAT order "%s" not written: the modem\'s order %J has slots QMI cannot name',
 						self.config.rat_order, nasmod.rat_order_names(cur.acquisition_order)));
+					delete args.acquisition_order;
+				}
+				else if (args.acquisition_order != null && config_check.rat_order_kept(self)) {
+					// the firmware drops a written order (config_check
+					// rat_order_learn); validate reports it
 					delete args.acquisition_order;
 				}
 			}

@@ -35,6 +35,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -43,6 +45,7 @@
 #include <unistd.h>
 
 #include <linux/if_link.h>
+#include <linux/wwan.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/genetlink.h>
@@ -265,6 +268,24 @@ qmit_spawn(uc_vm_t *vm, size_t nargs)
 		 * kill() below take the whole tree — and costs nothing else here, as
 		 * the daemon has no job control to inherit. */
 		setpgid(0, 0);
+
+		/* The signal state the daemon runs with must not reach the command.
+		 * uloop ignores SIGPIPE (SigIgn bit 13 on a running wwand, Chateau,
+		 * 2026-12-05), and an ignored signal STAYS ignored across execve —
+		 * only caught ones are reset (execve(2)). Inherited, it kept the
+		 * shell and lpac alive after the bridge closed their stdout: each
+		 * write failed with EPIPE and they ran on until the watchdog's kill().
+		 * The mask is cleared for the same reason; sigaction, not signal(),
+		 * because only it is async-signal-safe after fork. */
+		{
+			struct sigaction dfl = { .sa_handler = SIG_DFL };
+			sigset_t none;
+
+			sigemptyset(&dfl.sa_mask);
+			sigaction(SIGPIPE, &dfl, NULL);
+			sigemptyset(&none);
+			sigprocmask(SIG_SETMASK, &none, NULL);
+		}
 
 		/* child: stdin <- in[0], stdout -> out[1], stderr inherited */
 		if (dup2(in[0], STDIN_FILENO) < 0 ||
@@ -519,13 +540,16 @@ qmit_free(void *ptr)
 		if (t->wfd >= 0)
 			close(t->wfd);
 
-		/* a spawn handle GC'd without close(): try to reap; only signal a
-		 * child that is provably still ours. Probing with WNOHANG first
+		/* a spawn handle GC'd without close(): try to reap, and signal only
+		 * a pid that is still a child of ours. Probing with WNOHANG first
 		 * matters twice: (a) if uloop's SIGCHLD handler already reaped it,
-		 * the pid may be RECYCLED — a blind kill() would signal an unrelated
-		 * process; (b) a blocking waitpid() on an ignoring child would hang
-		 * the single-threaded uloop. If it still runs after SIGTERM, uloop's
-		 * global reaper collects it on exit — no zombie either way. */
+		 * the pid may be RECYCLED — a blind kill() would signal any process
+		 * that got it; the probe rules out every process that is not our
+		 * child, though not ANOTHER child of the daemon that got the same pid
+		 * after a wrap (a later spawn, a uloop.process) — rare, not
+		 * impossible; (b) a blocking waitpid() on an ignoring child would
+		 * hang the single-threaded uloop. If it still runs after SIGTERM,
+		 * uloop's global reaper collects it on exit — no zombie either way. */
 		if (t->pid > 0) {
 			int status;
 			pid_t r;
@@ -564,8 +588,10 @@ qmit_free(void *ptr)
  *
  * Probed with WNOHANG first for the same reason as the destructor: once uloop's
  * SIGCHLD handler has reaped the child, the pid may be RECYCLED and a blind
- * kill() would hit an unrelated process. r != 0 therefore means "already gone,
- * nothing to signal", not a failure to report.
+ * kill() would hit whatever process got it. The probe excludes everything that
+ * is not our child; a pid recycled onto ANOTHER child of the daemon still
+ * passes it (see the destructor). r != 0 therefore means "already gone, nothing
+ * to signal", not a failure to report.
  */
 static uc_value_t *
 qmit_kill(uc_vm_t *vm, size_t nargs)
@@ -956,7 +982,14 @@ qmit_qdiscover(uc_vm_t *vm, size_t nargs)
 
 		r = recvfrom(t->fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &fl);
 
-		if (r < 4)
+		/* only whole packets from the name server: the socket is the one the
+		 * QMI services will answer on, and a shorter datagram would leave the
+		 * server fields below as whatever the stack held. The name server
+		 * sends the full struct, the end-of-list sentinel included, from a
+		 * socket bound to QRTR_PORT_CTRL (net/qrtr/ns.c
+		 * service_announce_new :147,159 and qrtr_ns_init :771-774, linux
+		 * 6.18.55). */
+		if (r < (ssize_t)sizeof(pkt) || from.sq_port != QRTR_PORT_CTRL)
 			continue;
 
 		if (le32toh(pkt.cmd) != QRTR_TYPE_NEW_SERVER)
@@ -1012,6 +1045,14 @@ struct ifla_rmnet_flags {
 	uint32_t mask;
 };
 #endif
+
+/* The request buffers are `struct { struct nlmsghdr nlh; struct ifinfomsg ifi;
+ * char buf[512]; } req`, and the helpers below write attributes past the
+ * header. Handed `&req.nlh`, GCC sizes the destination by that 16-byte member
+ * and reports every attribute as -Wstringop-overflow, though maxlen is checked
+ * against the whole buffer. Handed the buffer itself (nlh is its first member,
+ * so the address is the same), the object it sizes is the real one. */
+#define REQ_NLH(r) ((struct nlmsghdr *)(void *)&(r))
 
 static struct rtattr *
 nla_begin(struct nlmsghdr *nlh, size_t maxlen, unsigned short type)
@@ -1131,9 +1172,9 @@ qmit_rmnet_add(uc_vm_t *vm, size_t nargs)
 	req.nlh.nlmsg_seq = 1;
 	req.ifi.ifi_family = AF_UNSPEC;
 
-	if (!nla_put(&req.nlh, sizeof(req), IFLA_IFNAME,
+	if (!nla_put(REQ_NLH(req), sizeof(req), IFLA_IFNAME,
 	             ucv_string_get(name), ucv_string_length(name) + 1) ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_LINK, &parent_idx, sizeof(parent_idx))) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_LINK, &parent_idx, sizeof(parent_idx))) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
@@ -1141,21 +1182,21 @@ qmit_rmnet_add(uc_vm_t *vm, size_t nargs)
 
 	/* every nla_* checked: a long ifname can fill the tail so that a later
 	 * nla_begin returns NULL — nla_end would then deref it */
-	linkinfo = nla_begin(&req.nlh, sizeof(req), IFLA_LINKINFO);
+	linkinfo = nla_begin(REQ_NLH(req), sizeof(req), IFLA_LINKINFO);
 
 	if (!linkinfo ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_INFO_KIND, "rmnet", 6)) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_INFO_KIND, "rmnet", 6)) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
 	}
 
-	infodata = nla_begin(&req.nlh, sizeof(req), IFLA_INFO_DATA);
+	infodata = nla_begin(REQ_NLH(req), sizeof(req), IFLA_INFO_DATA);
 
 	mux = (uint16_t)ucv_int64_get(mux_id);
 
 	if (!infodata ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_RMNET_MUX_ID, &mux, sizeof(mux))) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_RMNET_MUX_ID, &mux, sizeof(mux))) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
@@ -1165,15 +1206,15 @@ qmit_rmnet_add(uc_vm_t *vm, size_t nargs)
 		rf.flags = (uint32_t)ucv_int64_get(flags);
 		rf.mask = rf.flags;
 
-		if (!nla_put(&req.nlh, sizeof(req), IFLA_RMNET_FLAGS, &rf, sizeof(rf))) {
+		if (!nla_put(REQ_NLH(req), sizeof(req), IFLA_RMNET_FLAGS, &rf, sizeof(rf))) {
 			last_errno = EMSGSIZE;
 
 			return ucv_boolean_new(false);
 		}
 	}
 
-	nla_end(&req.nlh, infodata);
-	nla_end(&req.nlh, linkinfo);
+	nla_end(REQ_NLH(req), infodata);
+	nla_end(REQ_NLH(req), linkinfo);
 
 	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 
@@ -1311,17 +1352,17 @@ qmit_rmnet_flags_set(uc_vm_t *vm, size_t nargs)
 	req.ifi.ifi_family = AF_UNSPEC;
 	req.ifi.ifi_index = (int)idx;
 
-	linkinfo = nla_begin(&req.nlh, sizeof(req), IFLA_LINKINFO);
+	linkinfo = nla_begin(REQ_NLH(req), sizeof(req), IFLA_LINKINFO);
 
 	/* every nla_* checked — a full tail makes a later nla_begin return NULL */
 	if (!linkinfo ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_INFO_KIND, "rmnet", 6)) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_INFO_KIND, "rmnet", 6)) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
 	}
 
-	infodata = nla_begin(&req.nlh, sizeof(req), IFLA_INFO_DATA);
+	infodata = nla_begin(REQ_NLH(req), sizeof(req), IFLA_INFO_DATA);
 
 	/* The kernel stores `flags & mask`, so mask == flags yields exactly the
 	 * requested set — including clearing a bit the previous negotiation left
@@ -1333,15 +1374,15 @@ qmit_rmnet_flags_set(uc_vm_t *vm, size_t nargs)
 	mux = (uint16_t)ucv_int64_get(mux_id);
 
 	if (!infodata ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_RMNET_MUX_ID, &mux, sizeof(mux)) ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_RMNET_FLAGS, &rf, sizeof(rf))) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_RMNET_MUX_ID, &mux, sizeof(mux)) ||
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_RMNET_FLAGS, &rf, sizeof(rf))) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
 	}
 
-	nla_end(&req.nlh, infodata);
-	nla_end(&req.nlh, linkinfo);
+	nla_end(REQ_NLH(req), infodata);
+	nla_end(REQ_NLH(req), linkinfo);
 
 	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 
@@ -1521,6 +1562,149 @@ qmit_rmnet_mux_id(uc_vm_t *vm, size_t nargs)
 }
 
 /*
+ * wwan_info(name): what the kernel says about a wwan-framework link —
+ * { link_id, parentdev } — or null for any other netdev (or none at all).
+ * The `wwan` datapath identifies links by this rather than by name or
+ * ifindex order: the link id is the session, id 0 is the framework's
+ * default link, and mtk_t7xx overwrites its per-id slot when a second link
+ * takes an id already in use (t7xx_ccmni_wwan_newlink, t7xx_netdev.c:297-303,
+ * linux 6.18.55), so an id must be known to be free before it is created.
+ * IFLA_PARENT_DEV_NAME is the parent device's name on every netdev that has
+ * one (rtnl_fill_ifinfo, rtnetlink.c:2191-2193), IFLA_WWAN_LINK_ID the link's
+ * id (wwan_rtnl_fill_info, wwan_core.c:1033-1037).
+ */
+static uc_value_t *
+qmit_wwan_info(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *name = uc_fn_arg(0);
+	struct {
+		struct nlmsghdr nlh;
+		struct ifinfomsg ifi;
+	} req;
+	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+	struct rtattr *linkinfo, *kind, *infodata, *ida, *pdev;
+	struct nlmsghdr *rh;
+	unsigned int idx;
+	/* sized like rmnet_mux_id's reply buffer; union for alignment */
+	union { char b[16384]; struct nlmsghdr h; } resp;
+	char parent[IFNAMSIZ * 4];
+	uc_value_t *obj;
+	void *attrs;
+	size_t alen, plen;
+	ssize_t rlen;
+	int fd;
+
+	last_errno = 0;
+
+	if (ucv_type(name) != UC_STRING) {
+		last_errno = EINVAL;
+
+		return NULL;
+	}
+
+	idx = if_nametoindex(ucv_string_get(name));
+
+	if (!idx) {
+		last_errno = ENODEV;
+
+		return NULL;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.nlh.nlmsg_type = RTM_GETLINK;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST;
+	req.nlh.nlmsg_seq = 1;
+	req.ifi.ifi_family = AF_UNSPEC;
+	req.ifi.ifi_index = idx;
+
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+
+	if (fd < 0) {
+		last_errno = errno;
+
+		return NULL;
+	}
+
+	if (sendto(fd, &req, req.nlh.nlmsg_len, 0,
+	           (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		last_errno = errno;
+		close(fd);
+
+		return NULL;
+	}
+
+	rlen = nl_recv(fd, resp.b, sizeof(resp.b));
+	close(fd);
+
+	if (rlen < (ssize_t)NLMSG_LENGTH(sizeof(struct ifinfomsg))) {
+		last_errno = EIO;
+
+		return NULL;
+	}
+
+	rh = &resp.h;
+
+	/* a truncated datagram keeps the FULL length (see rmnet_mux_id) */
+	if (rh->nlmsg_len > (size_t)rlen) {
+		last_errno = EMSGSIZE;
+
+		return NULL;
+	}
+
+	if (rh->nlmsg_type == NLMSG_ERROR) {
+		int e = ((struct nlmsgerr *)NLMSG_DATA(rh))->error;
+
+		last_errno = e ? -e : EIO;
+
+		return NULL;
+	}
+
+	if (rh->nlmsg_type != RTM_NEWLINK)
+		return NULL;
+
+	attrs = (char *)NLMSG_DATA(rh) + NLMSG_ALIGN(sizeof(struct ifinfomsg));
+	alen = rh->nlmsg_len - NLMSG_LENGTH(sizeof(struct ifinfomsg));
+
+	linkinfo = rta_find(attrs, alen, IFLA_LINKINFO);
+
+	if (!linkinfo)
+		return NULL;
+
+	kind = rta_find(RTA_DATA(linkinfo), RTA_PAYLOAD(linkinfo), IFLA_INFO_KIND);
+
+	/* "wwan" plus its NUL, compared within the attribute's own payload */
+	if (!kind || RTA_PAYLOAD(kind) < 5 ||
+	    memcmp(RTA_DATA(kind), "wwan", 5) != 0)
+		return NULL;
+
+	infodata = rta_find(RTA_DATA(linkinfo), RTA_PAYLOAD(linkinfo), IFLA_INFO_DATA);
+	ida = infodata ? rta_find(RTA_DATA(infodata), RTA_PAYLOAD(infodata), IFLA_WWAN_LINK_ID) : NULL;
+
+	if (!ida || RTA_PAYLOAD(ida) < sizeof(uint32_t))
+		return NULL;
+
+	obj = ucv_object_new(vm);
+	ucv_object_add(obj, "link_id", ucv_int64_new(*(uint32_t *)RTA_DATA(ida)));
+
+	pdev = rta_find(attrs, alen, IFLA_PARENT_DEV_NAME);
+
+	if (pdev && RTA_PAYLOAD(pdev) > 0) {
+		/* NLA_NUL_STRING, but never trusted to be terminated here */
+		plen = RTA_PAYLOAD(pdev);
+
+		if (plen > sizeof(parent) - 1)
+			plen = sizeof(parent) - 1;
+
+		memcpy(parent, RTA_DATA(pdev), plen);
+		parent[plen] = 0;
+		ucv_object_add(obj, "parentdev", ucv_string_new(parent));
+	}
+
+	return obj;
+}
+
+/*
  * ethtool-netlink (genl) constants for the TX aggregation coalesce params.
  * Defined locally (stable UAPI values) so the build never depends on the host
  * carrying a recent linux/ethtool_netlink.h.
@@ -1568,7 +1752,7 @@ genl_resolve_family(int fd, const char *name)
 	req.genl.cmd = CTRL_CMD_GETFAMILY;
 	req.genl.version = 1;
 
-	if (!nla_put(&req.nlh, sizeof(req), CTRL_ATTR_FAMILY_NAME,
+	if (!nla_put(REQ_NLH(req), sizeof(req), CTRL_ATTR_FAMILY_NAME,
 	             name, strlen(name) + 1))
 		return 0;
 
@@ -1667,11 +1851,11 @@ qmit_rmnet_tx_aggr(uc_vm_t *vm, size_t nargs)
 	req.genl.cmd = WW_ETHTOOL_MSG_COALESCE_SET;
 	req.genl.version = WW_ETHTOOL_GENL_VERSION;
 
-	hdr = nla_begin(&req.nlh, sizeof(req),
+	hdr = nla_begin(REQ_NLH(req), sizeof(req),
 	                WW_ETHTOOL_A_COALESCE_HEADER | NLA_F_NESTED);
 
 	if (!hdr ||
-	    !nla_put(&req.nlh, sizeof(req), WW_ETHTOOL_A_HEADER_DEV_NAME,
+	    !nla_put(REQ_NLH(req), sizeof(req), WW_ETHTOOL_A_HEADER_DEV_NAME,
 	             ucv_string_get(name), ucv_string_length(name) + 1)) {
 		last_errno = EMSGSIZE;
 		close(fd);
@@ -1679,13 +1863,13 @@ qmit_rmnet_tx_aggr(uc_vm_t *vm, size_t nargs)
 		return ucv_boolean_new(false);
 	}
 
-	nla_end(&req.nlh, hdr);
+	nla_end(REQ_NLH(req), hdr);
 
-	if (!nla_put(&req.nlh, sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_MAX_BYTES,
+	if (!nla_put(REQ_NLH(req), sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_MAX_BYTES,
 	             &v_bytes, sizeof(v_bytes)) ||
-	    !nla_put(&req.nlh, sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_MAX_FRAMES,
+	    !nla_put(REQ_NLH(req), sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_MAX_FRAMES,
 	             &v_frames, sizeof(v_frames)) ||
-	    !nla_put(&req.nlh, sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_TIME_USECS,
+	    !nla_put(REQ_NLH(req), sizeof(req), WW_ETHTOOL_A_COALESCE_TX_AGGR_TIME_USECS,
 	             &v_usecs, sizeof(v_usecs))) {
 		last_errno = EMSGSIZE;
 		close(fd);
@@ -1846,6 +2030,130 @@ qmit_syslog_close(uc_vm_t *vm, size_t nargs)
 }
 
 /*
+ * pci_bar0_u32(bdf, offset[, value]): read one 32-bit register in the first
+ * page of a PCI function's BAR0, or write `value` there and read it back (the
+ * read flushes the posted write). Returns the value read, null on failure
+ * (last_error says why).
+ *
+ * For the one register write a PCIe modem's recovery needs while NO driver is
+ * bound: the MHI SoC reset request (MHI_SOC_RESET_REQ_OFFSET 0xb0, bit 0,
+ * drivers/bus/mhi/host/internal.h:15-16, 6.18.55). The kernel offers it only
+ * as /sys/bus/mhi/devices/mhiN/soc_reset, which exists only while
+ * mhi-pci-generic holds the device — and the state it is needed in is the one
+ * where the probe failed and the driver let go (hwops.uc). ucode cannot map
+ * memory, hence this.
+ *
+ * Narrow on purpose: the path is built here from a strictly formed BDF (never
+ * taken from the caller), only resource0, only the first 4 KiB, only aligned
+ * 32-bit access. The function must have memory decoding on (it does after a
+ * failed probe: pci_disable_device() clears only bus mastering, pci.c, 6.18.55);
+ * without it every read is all ones, which the caller treats as "not MHI".
+ */
+static uc_value_t *
+qmit_pci_bar0_u32(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *bdf = uc_fn_arg(0);
+	uc_value_t *off = uc_fn_arg(1);
+	uc_value_t *val = uc_fn_arg(2);
+	/* dddd:bb:dd.f, lower-case hex, the way sysfs names it */
+	static const char shape[] = "xxxx:xx:xx.f";
+	char path[96];
+	const char *b;
+	volatile uint32_t *regs;
+	struct stat st = { 0 };
+	int64_t o, v = 0;
+	uint32_t rd;
+	size_t i;
+	int fd;
+
+	last_errno = 0;
+
+	if (ucv_type(bdf) != UC_STRING || ucv_type(off) != UC_INTEGER ||
+	    (val && ucv_type(val) != UC_INTEGER)) {
+		last_errno = EINVAL;
+
+		return NULL;
+	}
+
+	b = ucv_string_get(bdf);
+
+	if (strlen(b) != sizeof(shape) - 1) {
+		last_errno = EINVAL;
+
+		return NULL;
+	}
+
+	for (i = 0; i < sizeof(shape) - 1; i++) {
+		bool ok = (shape[i] == 'x') ? ((b[i] >= '0' && b[i] <= '9') || (b[i] >= 'a' && b[i] <= 'f'))
+		        : (shape[i] == 'f') ? (b[i] >= '0' && b[i] <= '7')
+		        : (b[i] == shape[i]);
+
+		if (!ok) {
+			last_errno = EINVAL;
+
+			return NULL;
+		}
+	}
+
+	o = ucv_int64_get(off);
+
+	if (val)
+		v = ucv_int64_get(val);
+
+	if (o < 0 || o > 4092 || (o & 3) || v < 0 || v > 0xffffffffLL) {
+		last_errno = EINVAL;
+
+		return NULL;
+	}
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", b);
+
+	fd = open(path, (val ? O_RDWR : O_RDONLY) | O_SYNC | O_CLOEXEC);
+
+	if (fd < 0) {
+		last_errno = errno;
+
+		return NULL;
+	}
+
+	/* the file's size is the BAR's: never touch past it */
+	if (fstat(fd, &st)) {
+		last_errno = errno;
+		close(fd);
+
+		return NULL;
+	}
+
+	if (st.st_size < o + 4) {
+		last_errno = ERANGE;
+		close(fd);
+
+		return NULL;
+	}
+
+	regs = mmap(NULL, 4096, val ? (PROT_READ | PROT_WRITE) : PROT_READ, MAP_SHARED, fd, 0);
+	close(fd);
+
+	if (regs == MAP_FAILED) {
+		last_errno = errno;
+
+		return NULL;
+	}
+
+	/* A device that is gone reads all ones here (a master abort), not a
+	 * fault. What could fault is a removal of THIS function between the mmap
+	 * and the access, which revokes the mapping; wwand's own removals run
+	 * after these calls return, in the same thread. */
+	if (val)
+		regs[o / 4] = (uint32_t)v;
+
+	rd = regs[o / 4];
+	munmap((void *)regs, 4096);
+
+	return ucv_int64_new(rd);
+}
+
+/*
  * set_iface_token(name, token): set (or clear) the IPv6 interface identifier
  * the kernel uses when it forms a SLAAC address from a received RA.
  *
@@ -1916,7 +2224,7 @@ qmit_set_iface_token(uc_vm_t *vm, size_t nargs)
 	req.ifi.ifi_family = AF_UNSPEC;
 	req.ifi.ifi_index = (int)idx;
 
-	afspec = nla_begin(&req.nlh, sizeof(req), IFLA_AF_SPEC);
+	afspec = nla_begin(REQ_NLH(req), sizeof(req), IFLA_AF_SPEC);
 
 	if (!afspec) {
 		last_errno = EMSGSIZE;
@@ -1924,17 +2232,17 @@ qmit_set_iface_token(uc_vm_t *vm, size_t nargs)
 		return ucv_boolean_new(false);
 	}
 
-	af6 = nla_begin(&req.nlh, sizeof(req), AF_INET6);
+	af6 = nla_begin(REQ_NLH(req), sizeof(req), AF_INET6);
 
 	if (!af6 ||
-	    !nla_put(&req.nlh, sizeof(req), IFLA_INET6_TOKEN, &tok, sizeof(tok))) {
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_INET6_TOKEN, &tok, sizeof(tok))) {
 		last_errno = EMSGSIZE;
 
 		return ucv_boolean_new(false);
 	}
 
-	nla_end(&req.nlh, af6);
-	nla_end(&req.nlh, afspec);
+	nla_end(REQ_NLH(req), af6);
+	nla_end(REQ_NLH(req), afspec);
 
 	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 
@@ -2124,17 +2432,146 @@ qmit_rmnet_info(uc_vm_t *vm, size_t nargs)
 	return obj;
 }
 
+/*
+ * wwan_add(name, parentdev, link_id): one more session netdev on a modem
+ * of the kernel's wwan framework (mtk_t7xx, mhi_wwan_mbim) — what
+ * `ip link add NAME parentdev wwan0 type wwan linkid N` sends. The generic
+ * ucode rtnl module knows neither the `wwan` kind nor IFLA_PARENT_DEV_NAME.
+ *
+ * The framework refuses VLANs on these netdevs (NETIF_F_VLAN_CHALLENGED and
+ * ARPHRD_NONE, net/8021q/vlan.c:133-136 against t7xx_netdev.c:235,251, linux
+ * 6.18.55), so this is how a second MBIM session gets a netdev there at all.
+ * The kernel needs both IFLA_PARENT_DEV_NAME (the wwan DEVICE, /sys/class/wwan,
+ * not a netdev) and IFLA_WWAN_LINK_ID, or answers EINVAL
+ * (wwan_rtnl_validate, wwan_core.c:919-931).
+ *
+ * link_id is limited to the MBIM session range 0..255 here; the driver
+ * enforces its own lower bound (t7xx: below NIC_DEV_MAX 21,
+ * t7xx_netdev.c:297) and its refusal comes back as last_error().
+ */
+static uc_value_t *
+qmit_wwan_add(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *name = uc_fn_arg(0);
+	uc_value_t *parent = uc_fn_arg(1);
+	uc_value_t *link_id = uc_fn_arg(2);
+
+	struct {
+		struct nlmsghdr nlh;
+		struct ifinfomsg ifi;
+		char buf[512];
+	} req;
+
+	struct rtattr *linkinfo, *infodata;
+	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+	uint32_t id;
+	/* union: nlmsghdr alignment for the recv buffer (see rmnet_add) */
+	union { char b[1024]; struct nlmsghdr h; } resp;
+	ssize_t rlen;
+	int fd, err;
+
+	last_errno = 0;
+
+	if (ucv_type(name) != UC_STRING || ucv_type(parent) != UC_STRING ||
+	    ucv_type(link_id) != UC_INTEGER ||
+	    ucv_int64_get(link_id) < 0 || ucv_int64_get(link_id) > 255) {
+		last_errno = EINVAL;
+
+		return ucv_boolean_new(false);
+	}
+
+	id = (uint32_t)ucv_int64_get(link_id);
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req.nlh.nlmsg_type = RTM_NEWLINK;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+	req.nlh.nlmsg_seq = 1;
+	req.ifi.ifi_family = AF_UNSPEC;
+
+	if (!nla_put(REQ_NLH(req), sizeof(req), IFLA_IFNAME,
+	             ucv_string_get(name), ucv_string_length(name) + 1) ||
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_PARENT_DEV_NAME,
+	             ucv_string_get(parent), ucv_string_length(parent) + 1)) {
+		last_errno = EMSGSIZE;
+
+		return ucv_boolean_new(false);
+	}
+
+	linkinfo = nla_begin(REQ_NLH(req), sizeof(req), IFLA_LINKINFO);
+
+	if (!linkinfo ||
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_INFO_KIND, "wwan", 5)) {
+		last_errno = EMSGSIZE;
+
+		return ucv_boolean_new(false);
+	}
+
+	infodata = nla_begin(REQ_NLH(req), sizeof(req), IFLA_INFO_DATA);
+
+	if (!infodata ||
+	    !nla_put(REQ_NLH(req), sizeof(req), IFLA_WWAN_LINK_ID, &id, sizeof(id))) {
+		last_errno = EMSGSIZE;
+
+		return ucv_boolean_new(false);
+	}
+
+	nla_end(REQ_NLH(req), infodata);
+	nla_end(REQ_NLH(req), linkinfo);
+
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+
+	if (fd < 0) {
+		last_errno = errno;
+
+		return ucv_boolean_new(false);
+	}
+
+	if (sendto(fd, &req, req.nlh.nlmsg_len, 0,
+	           (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		last_errno = errno;
+		close(fd);
+
+		return ucv_boolean_new(false);
+	}
+
+	rlen = nl_recv(fd, resp.b, sizeof(resp.b));
+	close(fd);
+
+	/* NLM_F_ACK: a missed/short ACK is a failure, not success (see rmnet_add) */
+	if (rlen < (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr)) ||
+	    resp.h.nlmsg_len > (size_t)rlen ||
+	    resp.h.nlmsg_type != NLMSG_ERROR) {
+		last_errno = EIO;
+
+		return ucv_boolean_new(false);
+	}
+
+	err = ((struct nlmsgerr *)NLMSG_DATA(&resp.h))->error;
+
+	if (err != 0) {
+		last_errno = -err;
+
+		return ucv_boolean_new(false);
+	}
+
+	return ucv_boolean_new(true);
+}
+
 static const uc_function_list_t global_fns[] = {
 	{ "open",          qmit_open },
 	{ "open_tty",      qmit_open_tty },
 	{ "qrtr_open",     qmit_qrtr_open },
 	{ "spawn",         qmit_spawn },
 	{ "rmnet_add",     qmit_rmnet_add },
+	{ "wwan_add",      qmit_wwan_add },
+	{ "wwan_info",     qmit_wwan_info },
 	{ "rmnet_mux_id",  qmit_rmnet_mux_id },
 	{ "rmnet_flags_set", qmit_rmnet_flags_set },
 	{ "rmnet_tx_aggr", qmit_rmnet_tx_aggr },
 	{ "rmnet_info",    qmit_rmnet_info },
 	{ "set_iface_token", qmit_set_iface_token },
+	{ "pci_bar0_u32",  qmit_pci_bar0_u32 },
 	{ "last_error",    qmit_last_error },
 	{ "syslog_open",   qmit_syslog_open },
 	{ "syslog_emit",   qmit_syslog_emit },

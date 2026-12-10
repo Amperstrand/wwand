@@ -1101,7 +1101,143 @@ export function create(opts)
 
 	// modem reached service: write back l3 device names, run autosetup APN
 	// fill, (re)establish this modem's IDLE interface-bound contexts.
-	let modem_registered = (modem, data) => {
+	let modem_registered_rest, modem_registered, apply_cfg_plmn_now;
+
+	// the configured PLMN on a modem that is registered already (a card
+	// change reported after its registration, modem_sim_refresh): the
+	// selection only — the contexts were handled by that registration. The
+	// same guards as at a registration (non-QMI, configured, three tries,
+	// the card generation); a change makes the modem re-register, and that
+	// registration finds it done.
+	apply_cfg_plmn_now = (modem) => {
+		if (modem._cfg_plmn_done || modem._cfg_plmn_busy || modem.protocol == 'qmi' ||
+		    !modem.config?.mcc || !modem.config?.mnc || !self.modem_set_network_selection ||
+		    (modem._cfg_plmn_tries ?? 0) >= 3)
+			return;
+
+		let gen = modem._cfg_plmn_gen ?? 0;
+
+		modem._cfg_plmn_busy = true;
+		modem._cfg_plmn_reg_seen = false;
+		modem._cfg_plmn_tries = (modem._cfg_plmn_tries ?? 0) + 1;
+
+		self.modem_set_network_selection(modem.id, 'manual', modem.config.mcc,
+			sprintf('%s', modem.config.mnc), (err) => {
+				modem._cfg_plmn_busy = false;
+
+				if (self.modems[modem.id]?.modem !== modem)
+					return;
+
+				// a registration that came while this ran was held back by
+				// modem_registered (busy): its handling is owed from here
+				let reg = modem._cfg_plmn_reg_seen;
+				modem._cfg_plmn_reg_seen = false;
+
+				// yet another card meanwhile: the selection for that one
+				if ((modem._cfg_plmn_gen ?? 0) != gen) {
+					if (reg)
+						return modem_registered(modem, {});
+					if (modem.state == 'READY')
+						apply_cfg_plmn_now(modem);
+					return;
+				}
+
+				if (err)
+					log('warn', sprintf('modem %s: the configured PLMN %s/%s was not set (try %d of 3): %J',
+						modem.id, modem.config.mcc, modem.config.mnc, modem._cfg_plmn_tries, err));
+				else
+					modem._cfg_plmn_done = true;
+
+				if (reg)
+					modem_registered_rest(modem, {});
+			});
+	};
+
+	modem_registered = (modem, data) => {
+		// `option mcc`/`mnc` ON A MODEM WHOSE INIT DOES NOT WRITE IT. The QMI
+		// init sets the manual PLMN itself (modem_init_qmi.uc, "setting manual
+		// PLMN"); the MBIM and NCM backends never did, so a Fibocom FM350-GL
+		// configured for 262/01 stayed in automatic selection on 262/02
+		// (`+COPS: 0,2,"26202",7`, 2026-12-01). The interactive network
+		// selection already reaches both — NAS over a passthrough, AT+COPS,
+		// MBIM REGISTER_STATE — with its read-back guard, so the config takes
+		// that same path at the first registration, where the modem can take a
+		// selection. The rest of the registration — adopting and dialling the
+		// contexts — WAITS for it, or a dial goes out on the operator the
+		// modem is about to leave. Done once per modem object, so a later
+		// choice on the status page is not undone; a failure is tried again
+		// at the next registration, at most three times, so a
+		// selection the network keeps refusing does not re-register forever.
+		// a registration while the selection runs is the modem moving under
+		// it: noted, and the callback below runs the rest once, when it is
+		// done — a +CEREG URC can come before the selection's own answer
+		if (modem._cfg_plmn_busy) {
+			modem._cfg_plmn_reg_seen = true;
+			return;
+		}
+
+		// the first registration after a selection that CHANGED something:
+		// this is the modem on the new operator, and the wait is over
+		if (modem._cfg_plmn_wait) {
+			modem._cfg_plmn_wait.cancel();
+			modem._cfg_plmn_wait = null;
+		}
+
+		if (!modem._cfg_plmn_done && modem.protocol != 'qmi' &&
+		    modem.config?.mcc && modem.config?.mnc && self.modem_set_network_selection &&
+		    (modem._cfg_plmn_tries ?? 0) < 3) {
+			modem._cfg_plmn_busy = true;
+			modem._cfg_plmn_reg_seen = false;
+			modem._cfg_plmn_tries = (modem._cfg_plmn_tries ?? 0) + 1;
+
+			let gen = modem._cfg_plmn_gen ?? 0;
+
+			return self.modem_set_network_selection(modem.id, 'manual', modem.config.mcc,
+				sprintf('%s', modem.config.mnc), (err, res) => {
+					modem._cfg_plmn_busy = false;
+
+					// the modem object may have been replaced meanwhile
+					if (self.modems[modem.id]?.modem !== modem)
+						return;
+
+					// ANOTHER CARD came in while it ran (modem_sim_refresh
+					// counted it): this answer was for the card before, so it
+					// neither settles nor counts — the selection runs again
+					// for the card in the slot now, and the rest after it
+					if ((modem._cfg_plmn_gen ?? 0) != gen)
+						return modem_registered(modem, data);
+
+					if (err) {
+						log('warn', sprintf('modem %s: the configured PLMN %s/%s was not set (try %d of 3): %J',
+							modem.id, modem.config.mcc, modem.config.mnc, modem._cfg_plmn_tries, err));
+						return modem_registered_rest(modem, data);
+					}
+
+					modem._cfg_plmn_done = true;
+
+					// ALREADY RUNNING IT, or the modem re-registered before the
+					// selection answered: nothing left to wait for
+					if (res?.unchanged || modem._cfg_plmn_reg_seen)
+						return modem_registered_rest(modem, data);
+
+					// A CHANGE IS ACKNOWLEDGED BEFORE IT IS DONE — over NAS
+					// the set answers before the modem re-registers — so the
+					// rest waits for the next `registered`, which is the modem
+					// on the new operator. Bounded: a modem that announces
+					// none within 60 s gets its contexts anyway.
+					modem._cfg_plmn_wait = uloop.timer(60000, () => {
+						modem._cfg_plmn_wait = null;
+
+						if (self.modems[modem.id]?.modem === modem)
+							modem_registered_rest(modem, data);
+					});
+				});
+		}
+
+		return modem_registered_rest(modem, data);
+	};
+
+	modem_registered_rest = (modem, data) => {
 		// the slot list once per modem object, so the inventory knows the
 		// cards in the slots that are not active before anyone opens the
 		// status page (which reads it on its own after that)
@@ -1453,6 +1589,9 @@ export function create(opts)
 			_ppp_since: prev?._ppp_since,
 			// ...and the same for the wait on a control device's netdev
 			_netdev_since: prev?._netdev_since,
+			// the bus as read while the device was there: a rebuild of a
+			// waiting modem happens while its sysfs may be gone
+			bus: prev?.bus,
 		};
 	};
 
@@ -1606,8 +1745,8 @@ export function create(opts)
 	// whether anything started it.
 	//
 	// COMPARED HERE rather than trusted from the event. modem_mbim filters its
-	// own emit on a change (modem_mbim.uc:1092-1101) while the shared reapply
-	// tail emits on every re-read (modem_common.uc:901-907); one comparison, in
+	// own emit on a change (modem_mbim.uc:1095-1104) while the shared reapply
+	// tail emits on every re-read (modem_common.uc:905-911); one comparison, in
 	// the place that acts on it, cannot disagree with itself.
 	let modem_sim_refresh = (modem, data) => {
 		let entry = self.modems[modem.id];
@@ -1655,6 +1794,34 @@ export function create(opts)
 		// active is settled when the card starts, not per profile. 35 min by
 		// default: a card's rollback timer plus the attempts around it.
 		let m = entry.modem;
+
+		// ANOTHER CARD STARTS THE NETWORK SELECTION OVER: the FM350-GL came
+		// back in automatic selection after a slot switch to another card
+		// and registered on 262/03 although 262/01 was configured
+		// (+COPS: 0,2,"26203", 2026-12-02). So the configured PLMN is applied
+		// again, its tries counted afresh — the card is new, its refusals
+		// too — and a selection still running for the card before is told
+		// by the generation that it is stale (modem_registered). The new
+		// card's registration may already have been reported (it can come
+		// before this read), and none may follow: a modem registered now
+		// gets the selection at once; one still searching at its
+		// registration, through modem_registered.
+		if (m) {
+			m._cfg_plmn_done = false;
+			m._cfg_plmn_tries = 0;
+			m._cfg_plmn_gen = (m._cfg_plmn_gen ?? 0) + 1;
+
+			// a wait for the old card's re-registration is over too: its
+			// rest would run a second time beside the new card's
+			if (m._cfg_plmn_wait) {
+				m._cfg_plmn_wait.cancel();
+				m._cfg_plmn_wait = null;
+			}
+
+			if (m.state == 'READY' && !m._cfg_plmn_busy)
+				apply_cfg_plmn_now(m);
+		}
+
 		let hold = () => m?.recovery?.hold_for_card?.(+(entry.cfg?.card_hold ?? 2100),
 			sprintf('the card\'s own IPA changed the subscription (%s -> %s)', prev, now));
 
@@ -3044,7 +3211,7 @@ export function create(opts)
 			};
 
 		// TELL THE CONTEXTS FIRST, then stop the modem — the order _device_gone
-		// uses (modem_common.uc:946). Dropping `centry.ctx` below only releases
+		// uses (modem_common.uc:950). Dropping `centry.ctx` below only releases
 		// the daemon's HANDLE: the context object itself lives on with its
 		// monitor timers armed and its WDS clients alive, polling a hub that
 		// entry.modem.stop() has just closed. One orphan per removal, and its
@@ -3251,6 +3418,21 @@ export function create(opts)
 			// Together that is the device WE created and nothing else. Layout
 			// verified on the GL-X3000/RM520N, 2026-09-20.
 			let ours = () => {
+				// a wwan-framework modem's session link is no VLAN and not
+				// stacked: it is a link of its own on the same wwan device. Ours
+				// when the KERNEL calls it a session (link id > 0) on this
+				// modem's device and it carries the marker the `wwan` datapath
+				// sets — an operator's own `type wwan` link carries none
+				// (netlink.uc WWAN_OWNER)
+				let wdev = nlmod.wwan_parentdev(fx, entry.netdev);
+
+				if (wdev) {
+					let wi = fx.wwan_info ? fx.wwan_info(want) : null;
+
+					return wi?.parentdev == wdev && wi.link_id > 0 &&
+					       trim(fx.read(sprintf('/sys/class/net/%s/ifalias', want)) ?? '') == nlmod.WWAN_OWNER;
+				}
+
 				if (!fx.exists(sprintf('/sys/class/net/%s/lower_%s', want, entry.netdev)))
 					return false;
 
@@ -3630,6 +3812,11 @@ export function create(opts)
 		// one that killed the modem hit while it sat idle in SIM_BLOCKED.
 		nlmod.pin_runtime_pm(nlmod.default_fx((level, msg) => log(level, msg)), device);
 
+		// the bus decides whether a firmware reset may be taken at all
+		// (hwops.firmware_reset_strands) — read now, while the device is present
+		if (deps.bus_of)
+			entry.bus = deps.bus_of(device) ?? entry.bus;
+
 		entry.protocol = proto;
 
 		// pin the discovery-resolved tty so AT-driven backends (NCM) and the AT
@@ -3853,7 +4040,10 @@ export function create(opts)
 			                      fx: deps.datapath_fx };
 
 		entry.modem = be.modem.create({ ...common, datapath: datapath,
-		                                known_ident: entry._ident ?? null });
+		                                known_ident: entry._ident ?? null,
+		                                // why a firmware reset would strand this
+		                                // modem, or null (hwops.firmware_reset_strands)
+		                                reset_strands: hwops.firmware_reset_strands(entry.bus) });
 
 		// A MODEM THAT LEAVES QMAP AT RUNTIME IS RESET ONCE, early in its init.
 		// Coming from a muxed config, an RG650E answered no raw-IP dial at all
@@ -4606,6 +4796,13 @@ export function create(opts)
 					if (!act)
 						continue;
 
+					// the PCI re-probe is bringing this modem back
+					// (hwops.uc pci_recovering): a power cycle now would
+					// cut it off mid-reset, and on the HP EliteBook leave
+					// it off the bus
+					if (entry.bus?.bus == 'pci' && self.pci_recovering?.(entry.bus.bdf))
+						continue;
+
 					let gone = now - entry.waiting_since;
 
 					if (act == 'reset') {
@@ -4713,6 +4910,11 @@ export function create(opts)
 				// end the daemon from inside its tick
 				try { inventory_refresh(); }
 				catch (e) { log('warn', sprintf('SIM inventory refresh failed (%s)', e)); }
+
+				// a PCI modem whose driver probe failed (hwops.uc,
+				// PCI_REPROBE_GRACE): nothing else would ever notice it
+				try { self.pci_reprobe_tick?.(); }
+				catch (e) { log('warn', sprintf('PCI re-probe failed (%s)', e)); }
 
 				if (deps.board) {
 					let first = null;
@@ -5441,6 +5643,9 @@ export function create(opts)
 				euicc: (entry._euicc_for === entry.modem) ? (entry.euicc ?? null) : null,
 				msisdn: entry.modem?.info?.msisdn,
 				usb: entry.modem?.info?.usb,
+				// discovery.attachment, read at bind: { bus: 'usb', path } or
+				// { bus: 'pci', bdf, driver, reset_method }
+				bus: entry.bus ?? null,
 				identity_mismatch: entry.modem?.identity_mismatch,   // {expected,found} if the pinned IMEI didn't match
 				at_tty: entry.modem?.at_tty,
 				// at2 released for external tools
@@ -5634,6 +5839,10 @@ export function create(opts)
 		             // applies to, since offering an MBIM modem a qmi_wwan mux
 		             // is offering a config that cannot work.
 		             datapaths: datapath_catalog(),
+		             // packages of this source at another build than the
+		             // base, { pkg: version } (version.uc mismatched), null
+		             // when they agree; logged at start-up at error level
+		             install_mismatch: opts?.install_mismatch ?? null,
 		         } };
 	};
 
@@ -5749,7 +5958,7 @@ export function create(opts)
 	hwops.install(self, { log: log, check_modem: check_modem, board: deps.board,
 	                      board_gpio_ok: board_gpio_ok,
 	                      reset_fallback_ms: self.timing?.reset_fallback_ms,
-	                      timer: deps.hw_timer });
+	                      timer: deps.hw_timer, pci_fx: deps.pci_fx });
 
 	// A plugin parking a modem's radio (a card lent to another modem) or
 	// handing it back. The DAEMON records the park, so the hand-back follows
@@ -5927,6 +6136,38 @@ export function create(opts)
 			// the card behind the modem changed: the same forget-and-re-read
 			// a slot switch runs (simops.uc card_changed)
 			sim_changed: (ref, why) => self.card_changed ? self.card_changed(ref, why) : false,
+			// the modem stopped in its SIM step for want of a card (none
+			// inserted, or none that answered) and the card a plugin serves
+			// became usable — its PIN was entered: resume the init chain
+			// from that step, the same resume the backends run themselves
+			// when a card arrives (modem_init_qmi/modem_mbim retry_sim; a
+			// PIN/PUK block stays terminal). true when it resumed. Nothing
+			// beyond that: whether a card needs a PIN, and entering it, is
+			// the plugin's to know and do — the core sends no PIN here
+			retry_sim: (ref) => self.modems[ref]?.modem?.retry_sim?.() ?? false,
+			// the card a plugin serves this modem (a reader session): its
+			// identity { iccid, imsi } — either null while not known yet —
+			// or null when the session ends. A card that rides a reader
+			// never appears in the modem's own UIM slots (HW-proven on the
+			// RG502Q-EA, 2026-11-14), so the modem's own identity reads
+			// cannot see it; the core's reads adopt the published identity
+			// instead (sim.uc read_identity / unlock_uim consult
+			// modem.reader_card). Publishing re-runs nothing by itself:
+			// pair it with retry_sim (the modem stopped for want of that
+			// card) or sim_changed (a different card arrived)
+			reader_card: (ref, card) => {
+				let m = self.modems[ref]?.modem;
+
+				if (!m)
+					return false;
+
+				m.reader_card = (card == null) ? null : {
+					iccid: (card.iccid != null) ? sprintf('%s', card.iccid) : null,
+					imsi: (card.imsi != null) ? sprintf('%s', card.imsi) : null,
+				};
+
+				return true;
+			},
 			// a QMI client of a schema the plugin brings, on the modem's own
 			// channel and owned by the modem (modem.uc extra_client) — on an
 			// MBIM modem over its QMI passthrough (modem_mbim.uc extra_client;

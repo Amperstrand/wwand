@@ -1,7 +1,7 @@
 # wwand — current state
 
-_State of 2026-11-20: stable **v1.9.0** (feed release 2026.11.16), main **v1.10.0-dev**.
-69 host suites, all green (`cd tests && sh run_tests.sh` — it prints the count,
+_State of 2026-11-27: stable **v1.9.1** (tagged; feed stable pins it, not released yet — the last feed release 2026.11.16 is 1.9.0), main **v1.10.0-dev**.
+72 host suites, all green (`cd tests && sh run_tests.sh` — it prints the count,
 which moves too often to be worth repeating here)._
 
 This file describes **what is true now**. The dated log of how it got here is
@@ -9,8 +9,99 @@ This file describes **what is true now**. The dated log of how it got here is
 `gotchas.md`. Keeping them apart is deliberate: a running log with the current
 state buried at the top invites reading a months-old entry as present tense.
 
-## Open threads (2026-10-29) — where the next session picks up
+## Open threads (2026-11-27) — where the next session picks up
 
+- **Attach profile after a card change (2026-12-07).** Right after a card
+  change (a remote SIM coming up on the NR7101's RG502Q, 2026-12-06) the
+  firmware loads that card's carrier config, rewrites profile 1 itself and
+  answers the profile read and write with QMI 81 (EXTENDED_INTERNAL) for about
+  15 s. wwand gave up on the first refusal, so the attach went out with the
+  carrier config's APN ("service option not subscribed") until a later reapply
+  happened to come. `modem.uc reapply_sim` now retries an 81 up to four times,
+  `attach_busy` (5 s) apart, then re-attaches as usual; any other error is not
+  retried. Host-tested; the HW rerun (rsim relay to the NR7101) is still open.
+  The init path (`modem_init_qmi.uc attach_profile_go`) does not retry: 81 was
+  seen only after a card change.
+- **RAT order and NR bands on the T99W175 (2026-12-06, #75).** On the
+  EliteBook's T99W175 (F0.0.0.3.0.GC.003) the firmware accepts EVERY
+  acquisition order and keeps its own, one without NR too (it even turns
+  `umts,lte` into `lte,umts` on a write, never into the order given). Each try
+  re-attached both sessions, and the warning kept advising `option rat_order`.
+  Now the first read-back that shows it is remembered on the modem
+  (`config_check.uc rat_order_learn`, `rat_order_fixed`): further live sets
+  are refused before anything is stopped, the init stops writing, the get says
+  `rat_order_writable: false`, and the NR gap is an `info` without the advice.
+  The same firmware reports its NR bands only in TLV 0x28 (one mask, the form
+  before the SA/NSA split; not in libqmi), so wwand showed none: 0x28 is now
+  read when 0x2C/0x2D are absent (`nr5g_bands_combined`). Its band SET over
+  libqmi's 0x2F/0x30 was acknowledged and ignored (wwand reported it applied);
+  the combined set TLV 0x2B (IDL-8T) is taken and held, so the editor sends
+  that to such a firmware. HW-checked there.
+- **CI watches itself (2026-12-04).** The host build broke on an upstream
+  libubox change (1844187, 2026-11-27: `libubox.pc` configured into the build
+  tree, installed from the source tree) and every run from 2026-11-30 tested
+  nothing, unnoticed for five days. The CI now builds the host libraries
+  in-source, runs nightly against upstream HEAD, and a red run on main or
+  stable opens (or comments on) an issue "CI red on <branch>" that the next
+  green run closes — it shows up in every issue round.
+- **Audit of the rpcd/ubus permissions (2026-12-05).** `modem_plugin` is
+  one method for every plugin and rpcd grants methods, not arguments: the
+  eSIM-transfer, IPA and remote-SIM roles each reached every plugin's ops,
+  among them wwand-ims `mbn_load`/`mbn_read` (any root file in, any path
+  out). A call that carries a LuCI session is now checked with rpcd under
+  scope `wwand-plugin` (object = plugin, read/write) and ops get
+  `ctx.session`; each plugin's ACL grants only itself, and ims/ipa confine
+  a login's paths to `/tmp/wwand/`. wwand-ims's read role no longer reads
+  `/etc/config/wwand_ims` (SIP passwords): settings are a role of their
+  own. HW (NR7101): a session holding the eSIM-transfer grants is refused
+  for ims and reaches esim_transfer; root without a session is unchanged.
+  Left open: luci-app-wwand-rsim's `exec` patterns take free arguments
+  (no shell, but the remote-SIM test can be pointed at any host).
+- **Audit of the plugin boundary (2026-12-05).** plugins.uc, its use in
+  the daemon and ubus, and the ops of wwand-ims and wwand-ipa. An exception
+  in a ubus handler ends uloop (ucode lib/ubus.c, no `ubus.ex_handler`
+  registered), so the daemon stops and procd restarts it. Two hooks ran
+  plugin code unguarded: `modem_plugin` ops (now `plugin_failed`) and
+  `esim_guard` (now refuses on a throw). And `client.request` threw on a
+  value its schema cannot carry (wwand-ims `answer`/`hangup` with `id: "x"`
+  reached the u8 encoder): it answers `invalid_argument` now, which also
+  covers a throw from a plugin's later callbacks. wwand-ims checks the call
+  id and `volte` itself. Host-tested; no modem on the bench offers IMSA, so
+  the plugin path is not reachable on hardware here. wwand-ipa: paths
+  (`safe_path`) and the EID are allowlisted before its shell lines; sound.
+- **Audit of the native module (2026-12-05).** `wwand-io.c` and
+  `wwand-xfrm.c` read in full; three fixes. A spawned command no longer
+  inherits the daemon's ignored SIGPIPE (uloop ignores it, and an ignored
+  signal survives execve — the eSIM bridge's shell and lpac ran on after
+  their stdout was closed; `test_io_spawn`). `qdiscover` takes only whole
+  packets from the QRTR name server. `sa_add` clears the IPsec keys from its
+  buffers. Checked and sound: netlink length checks, the BAR access bounds,
+  the shell quoting of eSIM codes (`codes_ok`), close-on-exec on every daemon
+  fd (live, Chateau). Known and left: a spawn handle whose pid was recycled
+  onto another child of the daemon would signal that child (needs a pid wrap;
+  the comments now say so).
+- **An MHI modem held in its bootloader recovers by itself (2026-12-04).**
+  A PCI reset of the T99W175 on the HP EliteBook (ACPI `_RST` first) leaves
+  it in SBL, which mhi-pci-generic refuses, and only a deep power-off brought
+  it back. Measured: the MHI SoC reset with no driver bound and a probe 60 s
+  later does it. `hwops.uc` now unbinds a function held in SBL for 30 s,
+  requests the SoC reset through the new `wwand_io.pci_bar0_u32` and rescans
+  60 s later; the vanished-modem power cycle waits meanwhile. HW: the
+  EliteBook recovered in 105 s with no power cycle; the J3455 (FM350,
+  mtk_t7xx) is untouched (hwtest, no regression). Open: the module needs a
+  feed build to reach the boxes (hand-built x86 modules on both now, the
+  previous ones kept as `wwand_io.so.prev` / `.feed`); `reset_method bus`
+  is unmeasured and no longer needed for this.
+- **1.9.1 (2026-11-27):** tag `v1.9.1` on stable (2ddc494), fixes from
+  main by `cherry-pick -x`: #88, #93, #94, #95, #96, #98, the ME906s MBIM
+  refusal, the configured `option mtu`, `protocol 'ppp'` refused, the
+  `wwand-qrtr` wait note. Stayed on main: `esim info` (#99), the `qmi_apdu`
+  transport (so the E392 has no APDU channel on 1.9.x; stable's reference
+  says so), the esim_bridge event arrays, the USSD/SMS listeners on
+  `registered`. HW round green on all test devices; #88 and #96 checked on
+  the NR7101. Feed stable a2569cb6 pins it and carries openwrt-repo#7
+  (`wwand-mhi` without `kmod-qrtr-mhi`, the `wwand-qrtr` package). Open:
+  the feed release (`scripts/release-stable.sh`, the user's call).
 - **IPAd with the card's own eIM on 3.123 (2026-11-23):** the EG25-G box
   runs `option ipa_mode 'ipad'` + `option ipa '1'` (wwand-ipa/wwand-ipad
   0.2.0_p2) permanently now. The IDEMIA IoT eUICC holds its eIM
@@ -642,6 +733,16 @@ state buried at the top invites reading a months-old entry as present tense.
   through `../hwtest/run.sh` (procedure and pitfalls in `../hwtest/README.md`).
   The LTE3301-PLUS (EG06-E, now in MBIM mode) does not register with its current
   SIM, so its `connect` check fails for that reason alone.
+- **The plugin card-identity interface, and `retry_sim` (2026-11-21):** two deps
+  a card-serving plugin (wwand-rsim) needs around a reader card, shaped with the
+  maintainer's #80 review in mind — PIN entry belongs in the plugin, not the
+  core. `deps.reader_card(ref, card)` publishes the identity of the card a
+  plugin serves a modem (the card never appears in the modem's UIM slots,
+  HW-proven RG502Q-EA 2026-11-14; the core's reads adopt it, `sim.uc`
+  read_identity/unlock_uim), and `deps.retry_sim(ref)` resumes a modem that had
+  stopped for want of that card — the backends' own `retry_sim`, until now
+  reachable only through the full card-change process (`sim_changed`). The core
+  sends no PIN on any of these paths.
 
 ## What it is
 
@@ -892,33 +993,25 @@ place to check. One line each, with its opening sentence:
   with a request in flight. The worst of the family are writes that outlive their
   modem: a slot switch, an NV profile write, a network-selection write. Raised in
   review 2026-08-30, primitive closed 2026-08-31.
-- **TODO — recovery state has no identity boundary.** The counters, `proto_ok`
-  included, are keyed on the modem *id* and persist across daemon restarts
-  within a boot (tmpfs). Swap the physical modem behind that id and the
-  replacement inherits the arming the previous one earned. There is no sound
-  fix without evidence: a modem at that id which never answers is
-  indistinguishable from the same modem gone silent, which is precisely the case
-  the hardware rungs exist for — so refusing to inherit would disarm the wedged
-  modem this feature was built for. The IMEI does not *fully* close the window
-  either, since it only arrives after the modem has answered, by which point the
-  replacement has earned its own arming anyway — but it is not useless: once a
-  replacement IS detected, the inherited attempts/rung/proto-error counters are
-  the previous modem's outage and should be reset rather than escalated on. The
-  USB **iSerial** is the better lever, because this tree already reads it
-  pre-open (`discovery.resolve_modem_device`), so for hardware that exposes a
-  stable one the boundary can be closed opportunistically. Recorded because it
-  is a real narrowing of the invariant ("a modem at this id answered", not "this
-  modem answered"), and because the partial fixes are worth more than the
-  absolute framing suggested. Raised in review, 2026-08-30.
-- **TODO — nothing catches a mismatched split-package install.** The ucode tree
-  ships as a base package plus per-backend ones, and the feed's DEPENDS carry no
-  version. A base from one release running backends from another fails the way
-  a partial deploy did here on 2026-08-30: HEAD's `modem.uc` against r49's
-  `discovery.uc` stalled at `open_at` with **no log line at all**, which cost
-  several rounds of suspecting the new code. Worth an exact-version DEPENDS in
-  the feed, or a fail-loud internal API version constant checked at start-up —
-  the point being that it must be loud, since the silent stall is the whole
-  problem. Raised in review, 2026-08-30.
+- **DONE (2026-12-04) — a different modem behind the same id starts with
+  its own outage.** The counters are keyed on the modem id and persist across
+  daemon restarts within a boot, so a swapped-in modem inherited the attempts,
+  fired rungs and protocol errors of the one it replaced. `recovery.uc
+  note_identity` now records the IMEI with the counters (from `modem_common.uc
+  check_identity`, all three backends) and clears the outage when a different
+  one answers; the arming stays, since that answer came over the selected
+  protocol. What stays open by nature: before the replacement answers it is
+  indistinguishable from the old modem gone silent, which is the case the
+  hardware rungs exist for, so nothing can be cleared earlier. A modem refused
+  by a pinned `option imei` clears nothing.
+- **DONE (2026-12-04) — a mismatched split-package install is said at start-up.**
+  `version.uc mismatched` compares every installed package built from this
+  source (`SOURCE_PACKAGES`; `tools/check-packaging.py` fails when the feed
+  Makefile builds one the list lacks) against the base package's version, and
+  `main.uc` logs a difference at error level; status `globals.install_mismatch`
+  and `wwandctl status` (`INSTALL` line) keep it visible. Files deployed by
+  hand have no package version and are not compared. The feed's DEPENDS still
+  carry no version.
 - **DONE (2026-08-31) — the NCM/AT backend accepts a `cdc-wdm` as its AT port.**
   On a `huawei_cdc_ncm` modem the AT channel IS `/dev/cdc-wdm0` (the driver
   registers a cdc-wdm carrying AT alongside its NCM datapath), and wwand only

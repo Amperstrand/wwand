@@ -192,6 +192,27 @@ export function tai_text(tai, plmn)
 // is every non-MBIMEx backend, so the caller prints no row at all rather than a
 // placeholder.
 //
+// The bus a modem hangs on, as status `bus` reports it (discovery.attachment):
+// "usb 1-1.3" or "pci 0000:04:00.0 (mtk_t7xx)", null when unknown. A PCIe modem
+// whose driver cannot bring it back from a firmware reset says so, because
+// that changes what `wwandctl reset` does (hwops.firmware_reset_strands:
+// mtk_t7xx without an ACPI _RST in reset_method).
+export function bus_text(bus)
+{
+	if (bus?.bus == 'usb')
+		return sprintf('usb %s', bus.path ?? '?');
+
+	if (bus?.bus != 'pci')
+		return null;
+
+	let s = sprintf('pci %s%s', bus.bdf ?? '?', bus.driver ? sprintf(' (%s)', bus.driver) : '');
+
+	if (bus.driver == 'mtk_t7xx' && index(bus.reset_method ?? [], 'acpi') < 0)
+		s += '  [no ACPI reset: a modem reset cycles the radio]';
+
+	return s;
+};
+
 // THE DECISION LIVES HERE, not in the printf. wwandctl.uc is a script with a
 // top-level dispatch and no seam a test can reach; everything in it that judges
 // rather than prints belongs in this module, which is where reg_text and
@@ -263,7 +284,7 @@ export function reg_text(m)
 // The cadence floor, and the reason for it. `modem_signal` keeps wwand's
 // adaptive fast-telemetry loop warm (daemon.uc calls modem.watch()); that loop
 // polls the modem at 1 Hz and decays 6 s after the last request
-// (modem_common.uc:1336, :1041). One sample therefore costs ~6 s of 1 Hz modem
+// (modem_common.uc:1348, :1041). One sample therefore costs ~6 s of 1 Hz modem
 // traffic, so the duty cycle is 6/interval: 10 % at 60 s, 20 % at 30 s, 60 % at
 // 10 s — and at 6 s or below the loop NEVER decays and the modem is polled
 // around the clock. A global `Interval 10` in collectd.conf would do exactly

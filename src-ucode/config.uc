@@ -1547,6 +1547,14 @@ function validate(result)
 
 			if (!ctx.muxed) {
 				ctx.muxed = true;
+				// its channel is the netdev netifd claims, as for an interface
+				// that asked for muxing (assign_l3_names ran before this and
+				// named only those): without it the datapath fell back to its
+				// default child name (wwan0s1) while netifd waited for the
+				// interface's device (wwand0) — DEVICE_CLAIM_FAILED on the
+				// autosetup interface once `wwand-ims-setup` added a muxed IMS
+				// PDN beside it (HP EliteBook, T99W175, 2026-12-03)
+				ctx.mux_link ??= ctx.l3_name;
 				push(result.warnings, sprintf(
 					"interface %s: modem '%s' uses muxing, auto-assigned mux id %d", name, modem, id));
 			}
@@ -1785,7 +1793,7 @@ export function migrate_plan(raw, opts)
 				// THE ANCHORS BELONG TO THE INTERFACE THE MODEM WAS CREATED
 				// FROM. `device` is the obvious one; `netdev` is the same
 				// thing by another name — discovery resolves the modem and
-				// picks its datapath from it (discovery.uc:1081,1090), so a
+				// picks its datapath from it (discovery.uc:1180,1189), so a
 				// second interface supplying a different one would bind the
 				// section to the wrong hardware. Everything else in
 				// MIGRATE_MODEM_OPTS is modem POLICY (pincode, modes, mux,

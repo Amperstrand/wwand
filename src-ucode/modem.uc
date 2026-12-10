@@ -44,6 +44,8 @@ const TIMING_DEFAULTS = {
 	sync_retry: 1000,      // delay between CTL sync attempts
 	sim_settle: 5000,      // settle after PIN verify without indication (old: sleep 5)
 	ps_settle: 3000,       // let ATTACH_DETACH's detach complete before attaching again
+	attach_busy: 5000,     // retry an attach-profile write the firmware refused
+	                       // while it loads the new card's carrier config
 	card_poll: 1000,       // card-status re-poll while initializing
 	version_info: 10000,   // CTL GET_VERSION_INFO; unanswered -> service table unknown
 	init_reset: 30000,     // wait for a deferred init reset to take the modem off
@@ -202,13 +204,13 @@ export function create(opts)
 	// AFTER the cancel pass. The new timer fires with self.dms already null
 	// (modem.uc:2081) and set_opmode dereferences it unguarded (qmi_backend.uc:68),
 	// which in ucode is a throw inside a uloop callback: the daemon dies and procd
-	// respawns it. The MBIM twin carries the same guard (modem_mbim.uc:761, step_sim), and
+	// respawns it. The MBIM twin carries the same guard (modem_mbim.uc:764, step_sim), and
 	// every QMI site that re-arms tm.settle needs it too.
 	//
 	// `gen` is captured where the OPERATION begins, not read here — by the time a
 	// callback arrives the generation has already moved.
 	// EACH WAIT OWNS ITS OWN TIMER AND ITS OWN DEBT. `tm.settle` is a shared
-	// one-shot slot, also written by the init chain (modem_init_qmi.uc:618,
+	// one-shot slot, also written by the init chain (modem_init_qmi.uc:619,
 	// :696, :994), so parking radio-bounce waits there let a second one
 	// overwrite the first: teardown then cancelled only the newest, the older
 	// timer survived unreachable, and whichever fired first cleared the other's
@@ -938,12 +940,28 @@ export function create(opts)
 			if (!ctx?.ensure_attach_profile || !self.dms)
 				return cb ? cb(changed) : null;
 
-			ctx.ensure_attach_profile(self.attach_index ?? 1, (ch) => {
-				if (!ch)
-					return cb ? cb(changed) : null;
+			let sim_gen = self._gen;
+			let finish = () => cb ? cb(changed) : null;
+			let program;
 
-				let sim_gen = self._gen;
-				let finish = () => cb ? cb(changed) : null;
+			// RIGHT AFTER A CARD CHANGE the firmware is still loading that
+			// card's carrier config, which rewrites profile 1 itself, and
+			// it answers the profile read and write with EXTENDED_INTERNAL (81, libqmi
+			// 1.38 qmi-errors.h) until it is done: the RG502Q refused for
+			// about 15 s after a remote SIM came up, then took the same write
+			// (NR7101, 2026-12-06). Giving up there left the attach on the
+			// carrier config's APN ("service option not subscribed") until
+			// some later reapply happened to come. Bounded: a firmware that
+			// keeps answering 81 is not busy, it refuses.
+			program = (tries) => ctx.ensure_attach_profile(self.attach_index ?? 1, (ch, perr) => {
+				if (!ch && perr?.error == 'qmi' && perr.code == 81 && tries < 4) {
+					log('notice', sprintf('attach profile busy after the card change (QMI 81), retry %d in %d ms',
+						tries + 1, self.timing.attach_busy));
+					return settle_after(sim_gen, () => program(tries + 1), finish, self.timing.attach_busy);
+				}
+
+				if (!ch)
+					return finish();
 
 				// The attach profile reaches the network only on a new attach.
 				// Re-run it with NAS ATTACH_DETACH (radio on), not a DMS
@@ -1045,6 +1063,8 @@ export function create(opts)
 					finish();
 				});
 			});
+
+			program(0);
 		}, { ...(opts ?? {}), fresh: true });
 	};
 

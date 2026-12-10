@@ -50,6 +50,9 @@ export function default_fx()
 		realpath: (p) => realpath(p),
 		lsdir:    (p) => lsdir(p),
 		access:   (p) => access(p) == true,
+		// { link_id, parentdev } of a wwan-framework link, or null (wwand_io
+		// wwan_info; absent from an older .so)
+		wwan_info: (n) => (type(qmit.wwan_info) == 'function') ? qmit.wwan_info(n) : null,
 		// one QRTR name-server lookup: [ { service, instance, node, port } ],
 		// or null when the address family is missing (no qrtr in the kernel)
 		qrtr_servers: (ms) => {
@@ -246,13 +249,37 @@ export function netdev_for_device(device, fx)
 	if (substr(name, 0, 4) == 'wwan') {
 		let devdir = fx.realpath(sprintf('/sys/class/wwan/%s/device', name));
 
-		if (devdir)
+		// ONE wwan device can carry several netdevs: its default link and the
+		// session links the `wwan` datapath creates (netlink.uc
+		// setup_wwan_links), which take the stable names. The parent is the
+		// default link, which the kernel reports as link id 0 (wwand_io
+		// wwan_info). Taking the first in name order picked a session link
+		// once they were named wwand0/wwims. Without the helper the lowest
+		// ifindex stands in: the driver registers the default link at probe,
+		// before any session link can exist.
+		if (devdir) {
+			let best = null, best_idx = null;
+
 			for (let path in (fx.glob('/sys/class/net/*') ?? [])) {
 				let nd = basename(path);
 
-				if (fx.realpath(sprintf('/sys/class/net/%s/device', nd)) == devdir)
+				if (fx.realpath(sprintf('/sys/class/net/%s/device', nd)) != devdir)
+					continue;
+
+				if (fx.wwan_info?.(nd)?.link_id === 0)
 					return nd;
+
+				let idx = fx.read ? +trim(fx.read(sprintf('/sys/class/net/%s/ifindex', nd)) ?? '') : 0;
+
+				if (best == null || (idx > 0 && (best_idx == null || idx < best_idx))) {
+					best = nd;
+					best_idx = (idx > 0) ? idx : null;
+				}
 			}
+
+			if (best)
+				return best;
+		}
 
 		// mhi_net does NOT hang its netdev off the wwan device: the control
 		// ports live at .../mhiN/wwan/wwanN while the data channels are
@@ -424,6 +451,105 @@ export function sysfs_path_of(class_link, fx)
 		p = join('/', slice(parts, 0, length(parts) - 1));
 
 	return p;
+};
+
+// The bus a modem's control device hangs on, for the reset handling that
+// depends on it (hwops.firmware_reset_strands):
+//   { bus: 'usb', path: '1-1.3' }
+//   { bus: 'pci', bdf: '0000:04:00.0', driver: 'mtk_t7xx', reset_method: [ 'bus' ] }
+// or null when the device is unknown. Read while the device is PRESENT: a USB
+// modem that vanished has no sysfs left to read.
+//
+// A USB modem sits below a PCI device too — its xHCI controller — so the walk
+// goes from the device UPWARD and the first bus device it meets decides; a
+// walk from the root would call every USB modem a PCI one and judge it by its
+// host controller.
+//
+// `reset_method` is the PCI core's own list (pci.c, 6.18.55). It names `acpi`
+// exactly when the device's ACPI node has `_RST` (pci_dev_acpi_reset,
+// pci-acpi.c:960-966, 6.18.55) — the device-level reset mtk_t7xx's FLDR path
+// calls. Its PLDR path calls `MRST._RST`, which this list cannot show.
+export function attachment(device, fx)
+{
+	fx = fx ?? default_fx();
+
+	let name = basename(device ?? '');
+
+	if (!name)
+		return null;
+
+	let link = sprintf('/sys/class/usbmisc/%s/device', name);
+
+	if (fx.readlink(link) == null)
+		link = sprintf('/sys/class/wwan/%s/device', name);
+
+	let real = fx.realpath ? fx.realpath(link) : null;
+
+	if (real == null)
+		return null;
+
+	let parts = split(real, '/');
+
+	for (let i = length(parts) - 1; i > 0; i--) {
+		let c = parts[i];
+
+		if (match(c, /^[0-9]+-[0-9]+(\.[0-9]+)*$/))
+			return { bus: 'usb', path: c };
+
+		if (match(c, /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]$/)) {
+			let dir = join('/', slice(parts, 0, i + 1));
+			let rm = trim(fx.read(dir + '/reset_method') ?? '');
+
+			return {
+				bus: 'pci',
+				bdf: c,
+				driver: basename(fx.readlink(dir + '/driver')),
+				reset_method: (rm != '') ? split(rm, ' ') : [],
+			};
+		}
+	}
+
+	return null;
+};
+
+// PCI modems whose driver probe failed: functions of class 0x0d40xx (a
+// cellular controller, pci_ids.h PCI_CLASS_WIRELESS_* 0x0d, subclass 0x40;
+// the T99W175 and the FM350-GL report 0x0d4000) with no driver bound, while
+// a PCIe modem driver IS registered (mhi-pci-generic, mtk_t7xx) — without
+// one, an unbound modem is just an unsupported one. Such a function stays
+// on the bus with nothing to tell wwand it exists: no control port appears,
+// no hotplug follows. [ { bdf, id } ] (id 'vvvv:dddd'), [] when none.
+//
+// The measured case: a modem powered on while it was already listed (the HP
+// EliteBook's slot power cycle) is probed within milliseconds, reads all
+// ones ("BHI offset: 0xffffffff is out of range", "failed to prepare MHI
+// controller") and is left without a driver; once it has booted, a remove
+// and a rescan probe it fine (T99W175, OpenWrt r0-6896c32 / 6.18.64,
+// 2026-12-03). hwops.pci_reprobe_tick acts on this list.
+const PCI_MODEM_DRIVERS = [ 'mhi-pci-generic', 'mtk_t7xx' ];
+
+export function pci_unbound_modems(fx)
+{
+	fx = fx ?? default_fx();
+
+	if (!length(filter(PCI_MODEM_DRIVERS, (d) => fx.access('/sys/bus/pci/drivers/' + d))))
+		return [];
+
+	let out = [];
+
+	for (let dir in fx.glob('/sys/bus/pci/devices/*') ?? []) {
+		if (!match(trim(fx.read(dir + '/class') ?? ''), /^0x0d40/))
+			continue;
+
+		if (fx.readlink(dir + '/driver') != null)
+			continue;
+
+		let hex = (f) => replace(trim(fx.read(dir + '/' + f) ?? ''), /^0x/, '');
+
+		push(out, { bdf: basename(dir), id: sprintf('%s:%s', hex('vendor'), hex('device')) });
+	}
+
+	return out;
 };
 
 // /dev node ('/dev/cdc-wdm0', '/dev/wwan0qmi0', a bare basename) -> the

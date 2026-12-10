@@ -11,7 +11,7 @@
 import { fmt_plmn, fmt_sig, fmt_locks, reg_text, packet_service_text,
 	collectd_lines, collectd_interval, recovery_text, radio_text, select_args, euicc_text,
 	raw_num, qmi_service_id, qmi_raw_payload, qmi_raw_text, mbim_raw_text,
-	sms_slots, sms_delete_args } from 'wwand.wwandctl_fmt';
+	sms_slots, sms_delete_args, bus_text } from 'wwand.wwandctl_fmt';
 
 import * as libubus from 'ubus';
 import * as fs from 'fs';
@@ -115,6 +115,11 @@ function cmd_status(args)
 			m.mbimex ? sprintf(' MBIMEx %s', m.mbimex) : '', m.device ?? '?');
 		printf('  state       %s%s\n', m.state,
 			m.control_note ? sprintf('  [%s]', m.control_note) : '');
+
+		let bus = bus_text(m.bus);
+
+		if (bus)
+			printf('  bus         %s\n', bus);
 		printf('  SIM         %simsi %s  iccid %s\n', m.sim_name ? sprintf('"%s"  ', m.sim_name) : '',
 			m.imsi ?? '-', m.iccid ?? '-');
 
@@ -273,6 +278,12 @@ function cmd_status(args)
 	if (st.board?.id)
 		printf('BOARD       %s%s\n', st.board.id,
 			st.board.has_power ? ' (power/reset capable)' : '');
+
+	let mm = st.globals?.install_mismatch;
+
+	if (mm)
+		printf('INSTALL     packages from different builds: %s — upgrade them together\n',
+			join(', ', map(sort(keys(mm)), (p) => sprintf('%s %s', p, mm[p]))));
 }
 
 function cmd_modems()
@@ -653,7 +664,7 @@ if (json_mode) {
 //
 // WHY THE FLOOR. `modem_signal` keeps wwand's adaptive fast-telemetry loop warm
 // (daemon.uc calls modem.watch()); that loop polls the modem at 1 Hz and decays
-// 6 s after the last request (modem_common.uc:1336, :1041). One sample therefore
+// 6 s after the last request (modem_common.uc:1348, :1041). One sample therefore
 // costs ~6 s of 1 Hz modem traffic, so the duty cycle is 6/interval: 10 % at
 // 60 s, 20 % at 30 s, 60 % at 10 s — and at 6 s or below the loop NEVER decays
 // and the modem is polled around the clock. A global `Interval 10` in
