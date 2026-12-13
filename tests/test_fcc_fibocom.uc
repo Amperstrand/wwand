@@ -45,14 +45,24 @@ eq(fcc.response('0x00000001', fcc.key_of('DW5931EFCCLOCK', sha), sha),
 	'response: small challenge zero-padded consistently');
 
 // --- model_ids: selection order ----------------------------------------------
-// auto (no SMBIOS type 133 on the test host): the known ids, Dell first.
-eq(fcc.model_ids('fibocom'), [ 'DW5931EFCCLOCK', 'KHOIHGIUCCHHII' ],
-	'model_ids: auto -> known ids (Dell, Lenovo)');
-eq(fcc.model_ids(null), [ 'DW5931EFCCLOCK', 'KHOIHGIUCCHHII' ],
+// The SMBIOS read is injected: whether the test host carries a type 133 entry
+// of its own (a Lenovo laptop has the Lenovo id there) is not the suite's to
+// assume.
+let NO_SMBIOS = { smbios: () => null };
+// auto, no SMBIOS type 133 (a router, a CI runner): the known ids, Dell first.
+eq(fcc.model_ids('fibocom', NO_SMBIOS), [ 'DW5931EFCCLOCK', 'KHOIHGIUCCHHII' ],
+	'model_ids: auto, no SMBIOS -> known ids (Dell, Lenovo)');
+eq(fcc.model_ids(null, NO_SMBIOS), [ 'DW5931EFCCLOCK', 'KHOIHGIUCCHHII' ],
 	'model_ids: unset behaves as auto');
-// an explicit id pins exactly that one
-eq(fcc.model_ids('fibocom:MYOWNMODELID'), [ 'MYOWNMODELID' ],
-	'model_ids: fibocom:<id> pins one');
+// a host with its own type 133 entry: that id is tried before the known ones
+eq(fcc.model_ids('fibocom', { smbios: () => 'MYLAPTOPID' }),
+	[ 'MYLAPTOPID', 'DW5931EFCCLOCK', 'KHOIHGIUCCHHII' ],
+	'model_ids: auto, SMBIOS id first, then the known ids');
+// an explicit id pins exactly that one, without reading SMBIOS
+let smbios_reads = 0;
+eq(fcc.model_ids('fibocom:MYOWNMODELID', { smbios: () => { smbios_reads++; return 'X'; } }),
+	[ 'MYOWNMODELID' ], 'model_ids: fibocom:<id> pins one');
+eq(smbios_reads, 0, 'model_ids: a pinned id does not read SMBIOS');
 
 // --- unlock: drives GTFCCLOCKGEN/VER over a fake AT engine ---------------------
 // A fake AT engine: GEN hands out the HW challenge; VER answers 1 only for the
@@ -73,9 +83,29 @@ let fake_at = {
 
 // model_ids order is [Dell, Lenovo]; Dell is the first and should win at once.
 let got;
-fcc.unlock(fake_at, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got = ok_; });
+fcc.unlock(fake_at, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got = ok_; }, NO_SMBIOS);
 ok(got === true, 'unlock: succeeds on the Dell id');
 eq(ver_seen[0], 3436456810, 'unlock: sent the Dell response first');
+
+// A host whose own SMBIOS id is the one the modem accepts: it is tried first
+// and wins at once — no known id is needed.
+let lenovo_resp = fcc.response('0x40799ebd', fcc.key_of('KHOIHGIUCCHHII', sha), sha);
+let ver_host = [];
+let host_at = {
+	send: (cmd, cb) => {
+		if (cmd == 'AT+GTFCCLOCKGEN')
+			return cb(null, { lines: [ '+GTFCCLOCKGEN: 0x40799ebd', 'OK' ] });
+		let m = match(cmd, /AT\+GTFCCLOCKVER=([0-9]+)/);
+		push(ver_host, m ? +m[1] : null);
+		let good = (m && +m[1] == lenovo_resp);
+		return cb(null, { lines: [ sprintf('+GTFCCLOCKVER: %d', good ? 1 : 0), 'OK' ] });
+	},
+};
+let got_host;
+fcc.unlock(host_at, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got_host = ok_; },
+	{ smbios: () => 'KHOIHGIUCCHHII' });
+ok(got_host === true, 'unlock: succeeds on the host SMBIOS id');
+eq(length(ver_host), 1, 'unlock: the host SMBIOS id wins at once');
 
 // A modem with NO GTFCCLOCKGEN (plain ERROR) is not an FM350 FCC lock: unlock
 // stops on the first try and reports false, sending no VER.
@@ -87,7 +117,7 @@ let no_gtf = {
 	},
 };
 let got2;
-fcc.unlock(no_gtf, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got2 = ok_; });
+fcc.unlock(no_gtf, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got2 = ok_; }, NO_SMBIOS);
 ok(got2 === false, 'unlock: false when the modem has no GTFCCLOCKGEN');
 eq(sent, [ 'AT+GTFCCLOCKGEN' ], 'unlock: no VER sent without a challenge');
 
@@ -104,7 +134,7 @@ let ver0_counting = {
 		return ver0.send(cmd, cb);
 	},
 };
-fcc.unlock(ver0_counting, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got3 = ok_; });
+fcc.unlock(ver0_counting, (lvl, msg) => null, 'fibocom', sha, (ok_) => { got3 = ok_; }, NO_SMBIOS);
 ok(got3 === false, 'unlock: false when every id is rejected');
 eq(gen3, 2, 'unlock: tried both known ids (a fresh challenge each)');
 

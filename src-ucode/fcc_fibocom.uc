@@ -93,17 +93,23 @@ export function smbios_model_id()
 	return length(first) ? first : null;
 };
 
+// The SMBIOS read as an injectable `fx`. The tests pass their own: a test
+// host's firmware tables are not the suite's to assume (a Lenovo laptop
+// carries the Lenovo id in type 133, and "auto" is then not the known ids in
+// their documented order).
+const SMBIOS_FX = { smbios: smbios_model_id };
+
 // Candidate model-id strings for an `option fcc_auth` value. 'fibocom:<id>'
 // pins exactly one; otherwise the SMBIOS id (if any) is tried first, then the
-// known OEM ids.
-export function model_ids(cfg)
+// known OEM ids. `fx.smbios`: the SMBIOS read.
+export function model_ids(cfg, fx)
 {
 	let p = split(sprintf('%s', cfg ?? ''), ':');
 	if (p[0] == 'fibocom' && p[1] != null && p[1] != '')
 		return [ p[1] ];
 
 	let out = [];
-	let sm = smbios_model_id();
+	let sm = (fx ?? SMBIOS_FX).smbios();
 	if (sm)
 		push(out, sm);
 	for (let m in KNOWN_MODEL_IDS)
@@ -139,10 +145,11 @@ function challenge_of(lines)
 // engines are). Tries each model id from model_ids(cfg) with a fresh challenge.
 // cb(true) on the first +GTFCCLOCKVER: 1; cb(false) if none is accepted or the
 // firmware has no GTFCCLOCKGEN (not an FM350 FCC lock). `sha`: the injected
-// sha256 (see top of file). Never throws.
-export function unlock(at, log, cfg, sha, cb)
+// sha256 (see top of file). `fx.smbios`: the SMBIOS read (see model_ids).
+// Never throws.
+export function unlock(at, log, cfg, sha, cb, fx)
 {
-	let ids = model_ids(cfg);
+	let ids = model_ids(cfg, fx);
 	let i = 0, step;
 
 	step = () => {
