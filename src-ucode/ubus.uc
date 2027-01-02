@@ -484,6 +484,12 @@ export function publish(conn, daemon, log)
 				daemon.modem_reattach(req.args.modem, ok_reply(reply))),
 		},
 
+		modem_rat_backoff: {
+			args: { modem: '', op: '', ubus_rpc_session: '' },
+			call: (req) => defer(req, (reply) =>
+				daemon.modem_rat_backoff(req.args.modem, req.args.op, ok_reply(reply))),
+		},
+
 		modem_detach: {
 			args: { modem: '', ubus_rpc_session: '' },
 			call: (req) => defer(req, (reply) =>

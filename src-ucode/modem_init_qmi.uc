@@ -21,6 +21,7 @@ import * as qmi_backend from 'wwand.qmi_backend';
 import * as modem_common from 'wwand.modem_common';
 import * as modem_quirks from 'wwand.modem_quirks';
 import * as config_check from 'wwand.config_check';
+import * as rat_backoff from 'wwand.rat_backoff';
 import * as atcmd from 'wwand.atcmd';
 import * as datapath_qmi from 'wwand.modem_datapath_qmi';
 import * as nasmod from 'wwand.codec.schema.nas';
@@ -339,7 +340,7 @@ export function install(self, o)
 		// and then destroys the clients, which delivers `cancelled` to the AT
 		// command in flight — so this callback can arrive AFTER the modem is
 		// gone, and next() would drive the init chain over a dead instance.
-		// Same trap as modem.uc:197.
+		// Same trap as modem.uc:214.
 		let resume = (why) => {
 			if (resumed || self._gen != gen)
 				return;
@@ -849,6 +850,11 @@ export function install(self, o)
 						id.imsi));
 			}
 
+			// the card is known: the RAT back-off is kept per card, and an
+			// entry for this one has to be in force BEFORE the first
+			// registration attempt (step_confnet_modes below)
+			self.ratb?.select(id.iccid);
+
 			step_confnet();
 		});
 	};
@@ -872,6 +878,14 @@ export function install(self, o)
 		let order = nasmod.rat_order_ids(self.config.rat_order);
 		let sel = null;
 
+		// the RAT back-off (rat_backoff.uc) takes NR5G out of the modes for a
+		// card the network kept refusing 5G for — before the first
+		// registration attempt, so the bring-up does not buy the holes
+		let backed = self.ratb?.active() ?? false;
+
+		if (backed && mask != null)
+			mask = rat_backoff.off_mask(mask);
+
 		// `option mnc '030'` and `option mnc '30'` are different operators and
 		// both become the integer 30 — so the width the config string carries
 		// has to travel with it (libqmi 1.38, Set System Selection Preference
@@ -888,8 +902,10 @@ export function install(self, o)
 			};
 		}
 
-		// preserved: never reset modes/PLMN to defaults when unset
-		if (mask == null && order == null && !sel)
+		// preserved: never reset modes/PLMN to defaults when unset (the
+		// back-off is the one exception: it takes a bit out of what the
+		// modem runs, it never sets one)
+		if (mask == null && order == null && !sel && !backed)
 			return step_apply_init_reset(step_validate);
 
 		let args = {};
@@ -937,8 +953,20 @@ export function install(self, o)
 		// configured manual selection is conservatively (re-)applied.
 		self.nas.request('GET_SYSTEM_SELECTION_PREFERENCE', {}, (gerr, cur) => {
 			if (!gerr && cur) {
+				// nothing configured and the card is backed off: take nr5g
+				// out of what the modem runs
+				if (backed && args.mode_preference == null) {
+					let want = rat_backoff.off_mask(cur.mode_preference);
+
+					if (want == null)
+						log('warn', 'RAT back-off: the modem allows nr5g only — no other mode to leave it on');
+					else
+						args.mode_preference = want;
+				}
+
 				if (args.mode_preference != null && modem_common.modes_hold(self, args.mode_preference, cur.mode_preference)) {
-					log('info', sprintf('network modes "%s" already set — skipping', self.config.modes));
+					log('info', sprintf('network modes "%s" already set — skipping',
+						self.config.modes ?? sprintf('0x%02x', args.mode_preference)));
 					delete args.mode_preference;
 				}
 
@@ -972,7 +1000,8 @@ export function install(self, o)
 			args.change_duration = 1;
 
 			if (args.mode_preference != null)
-				log('notice', sprintf('setting network modes "%s" (mask 0x%02x)', self.config.modes, args.mode_preference));
+				log('notice', sprintf('setting network modes "%s" (mask 0x%02x)%s', self.config.modes ?? 'the modem\'s', args.mode_preference,
+					backed ? ' — RAT back-off: NR5G is refused for this SIM' : ''));
 
 			if (args.acquisition_order != null)
 				log('notice', sprintf('setting RAT order "%s" (modem had %s)', self.config.rat_order,

@@ -784,6 +784,30 @@ export function install(self, o)
 			}));
 	};
 
+	// the reject-aware RAT back-off (rat_backoff.uc) for one modem: its record
+	// for the card in it, and — op 'reset' — the admin's word against it: the
+	// record goes and nr5g is back in the configured modes at once, applied
+	// the way a RAT change is (the sessions stop, the radio cycles), so the
+	// result carries what that apply answers (mask, reattached, busy).
+	self.modem_rat_backoff = function(ref, op, cb) {
+		let entry = check_modem(ref, cb);
+
+		if (!entry)
+			return;
+
+		let m = entry.modem;
+
+		if (!m.ratb)
+			return cb({ error: 'unsupported_on_backend' });
+
+		if (op == 'reset') {
+			log('notice', sprintf('modem %s: RAT back-off reset', ref));
+			return m.rat_backoff_reset((err, res) => cb(err, err ? null : { reset: true, ...(res ?? {}) }));
+		}
+
+		cb(null, { rat_backoff: m.ratb.view() });
+	};
+
 	// force a network re-registration (deregister + re-attach) so automatic
 	// selection re-scans — the fix for a modem camped on a previously-selected
 	// PLMN (automatic only re-scans on a reselection trigger; this is it). NOT a

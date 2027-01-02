@@ -24,6 +24,8 @@ import * as modem_common from 'wwand.modem_common';
 import * as regdetail from 'wwand.regdetail';
 import * as telemetry_qmi from 'wwand.telemetry_qmi';
 import * as config_check from 'wwand.config_check';
+import * as rat_backoff from 'wwand.rat_backoff';
+import * as modem_quirks from 'wwand.modem_quirks';
 import * as modem_init_qmi from 'wwand.modem_init_qmi';
 import * as ctlmod from 'wwand.codec.schema.ctl';
 import * as dmsmod from 'wwand.codec.schema.dms';
@@ -194,6 +196,21 @@ export function create(opts)
 
 	let rec = modem_common.make_recovery(self, opts, log, 'qmi');
 
+	// The RAT back-off's record for the card in this modem (rat_backoff.uc).
+	// It reads and writes through the recovery's fx — the same files the
+	// counters use, hence the same fake in tests — but keeps its state under
+	// /etc, where a reboot does not clear it.
+	self.ratb = rat_backoff.enabled(opts.config)
+		? rat_backoff.create({
+			fx: opts.rat_backoff?.fx ?? opts.recovery?.fx ?? netlink.default_fx(log),
+			path: opts.rat_backoff?.path,
+			now: opts.rat_backoff?.now,
+			log: log,
+			policy: rat_backoff.policy_of(opts.config),
+		}) : null;
+
+	self.ratb?.load();
+
 	// shared one-shot timer holder; teardown cancels whatever is pending.
 	let tm = { retry: null, reg: null, settle: null, at_drain: null, probe: null, init_reset: null };
 
@@ -202,7 +219,7 @@ export function create(opts)
 	// clients, which delivers a synchronous `cancelled` to everything in flight —
 	// so an outer set_opmode callback that ignores its error re-arms tm.settle
 	// AFTER the cancel pass. The new timer fires with self.dms already null
-	// (modem.uc:2093) and set_opmode dereferences it unguarded (qmi_backend.uc:68),
+	// (modem.uc:2347) and set_opmode dereferences it unguarded (qmi_backend.uc:68),
 	// which in ucode is a throw inside a uloop callback: the daemon dies and procd
 	// respawns it. The MBIM twin carries the same guard (modem_mbim.uc:764, step_sim), and
 	// every QMI site that re-arms tm.settle needs it too.
@@ -210,7 +227,7 @@ export function create(opts)
 	// `gen` is captured where the OPERATION begins, not read here — by the time a
 	// callback arrives the generation has already moved.
 	// EACH WAIT OWNS ITS OWN TIMER AND ITS OWN DEBT. `tm.settle` is a shared
-	// one-shot slot, also written by the init chain (modem_init_qmi.uc:619,
+	// one-shot slot, also written by the init chain (modem_init_qmi.uc:620,
 	// :696, :994), so parking radio-bounce waits there let a second one
 	// overwrite the first: teardown then cancelled only the newest, the older
 	// timer survived unreachable, and whichever fired first cleared the other's
@@ -1715,6 +1732,11 @@ export function create(opts)
 		log(n == 1 ? 'notice' : 'debug', sprintf('network reject: %s%s', line,
 			n > 1 ? sprintf(' (%d times)', n) : ''));
 
+		// the RAT back-off counts every permanent NR5G reject, registered or
+		// not: the serving-system update that takes LTE down arrives AFTER
+		// the reject, so "still registered" here says nothing about a hole
+		self._ratb_reject(r);
+
 		// a reject of one domain on a modem that is registered (the CS half
 		// of a combined attach) is logged, and is not why it is "not
 		// registered"
@@ -1727,6 +1749,242 @@ export function create(opts)
 			sprintf('reject cause %d', r.reject_cause);
 		delete d.stale;
 		self.reg_detail = d;
+	};
+
+	// --- the RAT back-off (rat_backoff.uc) ------------------------------
+	//
+	// The record decides; this puts its decision on the modem. A verdict or a
+	// probe transition sets ratb.need_apply, and _ratb_apply writes the mode
+	// mask the way the settings editor changes the RAT (netsel_ops
+	// modem_set_settings): the sessions stop, the preference is written, the
+	// radio cycles low_power -> online, and the daemon's reconnect brings the
+	// sessions back. Read before write — a modem already on the mask is left
+	// alone — and retried by the tick while it cannot run (a reattach in
+	// progress, an operator detach, a park), so a verdict that lands mid-hole
+	// waits for the hole to end instead of stacking a second cycle on it.
+	const RATB_TICK_MS = 10000;
+	const RATB_TRIES = 3;
+
+	// the radio may be cycled for the back-off
+	let ratb_quiet = () => self.state == 'READY' && !self.detached && !self._reattaching &&
+		!self.lowpower_parked && !self._plugin_held && !!self.nas;
+
+	// a firmware that applies the modes only at its reset: nothing live here
+	let ratb_deferred = () => modem_quirks.for_model(self.info?.model).settings_deferred;
+
+	// registered, with LTE among the radio interfaces (the RAT that works —
+	// a probe starts only from there); no interface list counts as yes
+	let ratb_on_lte = () => self.reg?.registration == nasmod.REG_REGISTERED &&
+		(self.reg.radio_ifs == null || index(self.reg.radio_ifs, nasmod.RADIO_IF_LTE) >= 0);
+
+	self._ratb_reject = function(r) {
+		let rb = self.ratb;
+		let res;
+
+		if (!rb)
+			return;
+
+		try {
+			res = rb.on_reject(r, self.reg);
+		} catch (e) {
+			return log('err', sprintf('RAT back-off: %s', e));
+		}
+
+		if (!res?.verdict)
+			return;
+
+		let v = rb.view();
+
+		if (res.probe_failed) {
+			log('notice', sprintf('RAT back-off: probe failed — %s refused NR5G again (cause %d); nr5g off again, next probe in %d s',
+				res.plmn, res.cause, v?.probe_in ?? 0));
+			return self._ratb_apply();
+		}
+
+		if (v?.mask_refused) {
+			// off, and 5G was offered anyway: the write did not take, or the
+			// firmware ignores the mask. Nothing here can fix that, so the
+			// radio is left alone and status carries the count.
+			return log(v.mask_refused == 1 ? 'notice' : 'debug', sprintf(
+				'RAT back-off: %s refused NR5G %d times although nr5g is switched off for this SIM — the modem does not hold its mode mask',
+				res.plmn, rb.policy.rejects * v.mask_refused));
+		}
+
+		rb.note_cell(self.cells?.serving);
+		log('notice', sprintf('RAT back-off: %d NR5G rejects on %s within %d s (last cause %d) — taking nr5g out of the network modes for this SIM (iccid …%s); next probe in %d s',
+			rb.policy.rejects, res.plmn, rb.policy.window, res.cause,
+			slice(rb.iccid ?? '', -6), v?.probe_in ?? 0));
+
+		self._ratb_apply();
+	};
+
+	// cb(err, res) — res { mask, reattached } after a write, { unchanged: true }
+	// when the modem already ran the mask, { deferred: true } on a firmware
+	// that applies the modes at its reset, err { error: 'busy' } when another
+	// radio cycle runs (the tick retries a verdict on its own).
+	self._ratb_apply = function(cb) {
+		let rb = self.ratb;
+		let gen = self._gen;
+
+		if (!rb)
+			return cb?.({ error: 'unsupported' });
+
+		if (!rb.need_apply)
+			return cb?.(self._ratb_busy ? { error: 'busy' } : null, { unchanged: true });
+
+		if (self._ratb_busy || !ratb_quiet())
+			return cb?.({ error: 'busy', detail: 'a reattach, detach or park is running' });
+
+		if (ratb_deferred()) {
+			// written alone, the preference waits for the reset this firmware
+			// needs before it uses one; the bring-up's own write (init
+			// step_confnet_modes) is what puts the back-off in force here
+			rb.need_apply = false;
+			log('notice', 'RAT back-off: this firmware applies the network modes at its next reset');
+			return cb?.(null, { deferred: true });
+		}
+
+		if ((self._ratb_tries ?? 0) >= RATB_TRIES) {
+			rb.need_apply = false;
+			return cb?.({ error: 'failed', detail: 'the modem refused the network modes three times' });
+		}
+
+		self._ratb_busy = true;
+
+		// the outcome of one attempt: on an error the apply stays pending (the
+		// tick retries) and a probe that could not be switched on is abandoned
+		// — its window must not run with nr5g still off and count as a pass
+		let settle = (err, res) => {
+			self._ratb_busy = false;
+			rb.need_apply = !!err;
+
+			if (err && rb.is_probing()) {
+				rb.probe_end('abandoned');
+				log('notice', 'RAT back-off: probe abandoned — nr5g could not be switched on');
+			}
+
+			cb?.(err, res);
+		};
+
+		self.nas.request('GET_SYSTEM_SELECTION_PREFERENCE', {}, (err, cur) => {
+			if (gen != self._gen) {
+				self._ratb_busy = false;
+				return cb?.({ error: 'cancelled' });
+			}
+
+			let live = (!err && cur) ? cur.mode_preference : null;
+			let cfg = qmi_backend.parse_modes(self.config.modes);
+			let off = rb.is_off();
+			let want = off ? rat_backoff.off_mask(cfg ?? live) : rat_backoff.on_mask(cfg, live);
+
+			if (want == null) {
+				log('warn', sprintf('RAT back-off: no network modes to write (live %J, configured %s) — not touching the radio',
+					live, self.config.modes));
+				return settle({ error: 'failed', detail: 'no network modes to write' });
+			}
+
+			if (modem_common.modes_hold(self, want, live)) {
+				log('info', sprintf('RAT back-off: the modem already runs mask 0x%02x — not touching the radio',
+					want & nasmod.MODE_ALL));
+				return settle(null, { unchanged: true, mask: want & nasmod.MODE_ALL });
+			}
+
+			self.with_sessions_released('reattach', (done) => {
+				self.nas.request('SET_SYSTEM_SELECTION_PREFERENCE', { mode_preference: want, change_duration: 1 }, (werr) => {
+					if (werr) {
+						self._ratb_tries = (self._ratb_tries ?? 0) + 1;
+						log('warn', sprintf('RAT back-off: setting the network modes to 0x%02x was refused: %J%s',
+							want, werr, self._ratb_tries < RATB_TRIES ? ' — retrying' : ' — giving up until the next bring-up'));
+						return done({ error: 'qmi', detail: werr });
+					}
+
+					self._ratb_tries = 0;
+					log('notice', sprintf('RAT back-off: network modes set to 0x%02x (%s), cycling the radio',
+						want, off ? 'without nr5g' : 'with nr5g'));
+
+					self.reattach((rerr) => {
+						if (rerr)
+							log('warn', sprintf('RAT back-off: the radio cycle after the mode change failed: %J', rerr));
+
+						done(null, { mask: want, reattached: !rerr });
+					});
+				}, { no_recovery: true });
+			}, (aerr, res) => settle(aerr, res));
+		}, { no_recovery: true });
+	};
+
+	// the tick (every RATB_TICK_MS while READY): an apply that had to wait,
+	// a probe that is due, and the supervision of one that runs.
+	self._ratb_tick = function() {
+		let rb = self.ratb;
+
+		if (!rb)
+			return;
+
+		if (rb.need_apply)
+			return self._ratb_apply();
+
+		// no probe on a firmware that cannot switch the modes live: it would
+		// run with nr5g off and pass for the wrong reason
+		if (rb.probe_due() && ratb_on_lte() && !ratb_deferred()) {
+			if (!rb.probe_start())
+				return;
+
+			log('notice', sprintf('RAT back-off: probing — nr5g back in the network modes for %d s', rb.policy.probe));
+			return self._ratb_apply();
+		}
+
+		let outcome = rb.probe_tick(self.reg?.registration == nasmod.REG_REGISTERED);
+
+		if (outcome == 'passed') {
+			log('notice', 'RAT back-off: probe passed — no NR5G reject in the window; nr5g stays in the network modes for this SIM');
+			return self._ratb_apply();
+		}
+
+		if (outcome == 'abandoned') {
+			log('notice', sprintf('RAT back-off: probe abandoned — the modem left the network; nr5g off again, next probe in %d s',
+				rb.view()?.probe_in ?? 0));
+			return self._ratb_apply();
+		}
+	};
+
+	self._ratb_arm = function() {
+		if (!self.ratb || tm.ratb)
+			return;
+
+		let tick;   // forward-declared (self-referencing arrow)
+
+		tick = () => {
+			if (!self.nas)
+				return;   // torn down: the cancel pass ran before this fired
+
+			tm.ratb = null;
+
+			if (ratb_quiet())
+				self._ratb_tick();
+
+			tm.ratb = uloop.timer(RATB_TICK_MS, tick);
+		};
+
+		tm.ratb = uloop.timer(RATB_TICK_MS, tick);
+	};
+
+	// the admin's reset (ubus modem_rat_backoff): the record goes and the
+	// modem is put back on the configured modes at once. cb(err, res).
+	self.rat_backoff_reset = function(cb) {
+		let rb = self.ratb;
+
+		if (!rb)
+			return cb({ error: 'unsupported' });
+
+		let had = rb.reset();
+
+		rb.need_apply = had;
+
+		log('notice', sprintf('RAT back-off: reset for iccid …%s (%s)', slice(rb.iccid ?? '', -6),
+			had ? 'the record is cleared' : 'there was no record'));
+
+		self._ratb_apply((err, res) => cb(err, { reset: had, ...(res ?? {}) }));
 	};
 
 	// A carrier-aggregation indication is a TRIGGER, not a source: the carrier
@@ -2037,6 +2295,16 @@ export function create(opts)
 	// telemetry_qmi.uc attaches watch/_start_telemetry/… methods
 	let telem = telemetry_qmi.install(self, { log: log, emit: emit });
 
+	// the RAT back-off's supervision rides on the telemetry's lifetime: armed
+	// when the telemetry starts (every READY entry), cancelled with the other
+	// timers at teardown
+	let telem_start = self._start_telemetry;
+
+	self._start_telemetry = function() {
+		telem_start();
+		self._ratb_arm();
+	};
+
 	// --- lifecycle ---------------------------------------------------------
 
 	self.start = function() {
@@ -2117,7 +2385,7 @@ export function create(opts)
 			if (t)
 				t.cancel();
 
-		tm.retry = tm.reg = tm.settle = tm.delay = tm.at_drain = tm.probe = tm.init_reset = tm.reset_watch = tm.ca_ind = null;
+		tm.retry = tm.reg = tm.settle = tm.delay = tm.at_drain = tm.probe = tm.init_reset = tm.reset_watch = tm.ca_ind = tm.ratb = null;
 
 		// a settle wait cancelled just above never runs its body, so the
 		// continuation it owed is paid here instead — otherwise a ubus reattach
@@ -2235,6 +2503,8 @@ export function create(opts)
 		// never re-registered the DSD indication (so the data-system mode fell
 		// back to polling) — for the whole remaining life of the daemon, with
 		// nothing in the log to say so.
+		self._ratb_busy = false;
+		self._ratb_tries = 0;
 		self._nas_evt_armed = false;
 		self._nas_ind_armed = false;
 		self._wds_ind_armed = false;

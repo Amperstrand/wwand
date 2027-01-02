@@ -129,6 +129,7 @@ function run_next()
 		config: s.cfg.config ?? {},
 		datapath: s.cfg.datapath,
 		recovery: s.cfg.recovery ?? { fx: fakefx.create(), state_dir: '/state' },
+		rat_backoff: s.cfg.rat_backoff,
 		at: s.cfg.at ?? { fx: fakefx.create() },   // no AT port unless injected
 		timing: { ...TIMING, ...(s.cfg.timing ?? {}) },
 		deps: {
@@ -3371,6 +3372,340 @@ scenario('sim-reapply-plugin-held', {
 		ok(length(ps_held.modes ?? []) >= 1 && ps_held.modes[0] == 1,
 			'plugin-held: the change still cycles the radio (low power first)');
 	});
+
+
+// --- RAT back-off (rat_backoff.uc): the record decides, the modem applies ----
+// Three NR5G rejects the network means (cause 9, 27: permanent — "this SIM
+// gets no 5G here") take nr5g out of the modem's mode mask for the card, the
+// way the settings editor changes the RAT: the sessions stop, the preference
+// is written, the radio cycles. A record in the file does it at bring-up,
+// BEFORE the first registration attempt. test_rat_backoff is the state machine
+// itself; these pin the wiring.
+const RB_PATH = '/state/rat_backoff.json';
+const RB_ICCID = '89490200001022832490';
+const RB_LTE = 1 << 4, RB_NR = 1 << 6;
+
+// a system-selection preference the mock keeps: what the modem "runs"
+function ssp_stateful(refuse)
+{
+	let st = { mask: RB_LTE | RB_NR };
+
+	return {
+		st: st,
+		handlers: {
+			GET_SYSTEM_SELECTION_PREFERENCE: () => ({ mode_preference: st.mask, network_selection: 1 }),
+			SET_SYSTEM_SELECTION_PREFERENCE: (args) => {
+				if (refuse)
+					return { __error: refuse };
+
+				st.mask = args.mode_preference ?? st.mask;
+				return {};
+			},
+		},
+	};
+}
+
+function rb_record(now, over)
+{
+	return { version: 1, cards: { [RB_ICCID]: {
+		plmns: { '242/02': { count: 0, total: 3, causes: { '9': 3 }, first_at: null, last_at: now - 5 } },
+		state: 'off', since: now - 5, failed_probes: 0, probe_at: now + 86400, probe_started: null,
+		mask_refused: 0, verdict_at: now - 5, last_plmn: '242/02',
+		...(over ?? {}),
+	} } };
+}
+
+function rb_nr_rejects(mock, modem, n)
+{
+	for (let i = 0; i < n; i++)
+		mock.indicate(3, modem.nas.cid, 'NETWORK_REJECT_IND', { radio_if: 12, service_domain: 2,
+			reject_cause: 9, plmn: { mcc: 242, mnc: 2, mnc_pcs_digit: 0 } });
+}
+
+let rb_masks = (mock) => map(mock.calls_for('SET_SYSTEM_SELECTION_PREFERENCE'),
+	(c) => [ c.args.mode_preference, c.args.change_duration ]);
+let rb_opmodes = (mock) => map(mock.calls_for('SET_OPERATING_MODE'), (c) => c.args?.mode);
+let rb_first = (mock, name) => index(mock.calls, filter(mock.calls, (c) => c.name == name)[0]);
+
+// poll until the modem is READY (the suite's files run in parallel; a fixed
+// delay is a flake)
+function rb_when_ready(modem, fn, tries)
+{
+	if (modem.state == 'READY')
+		return fn();
+
+	if ((tries ?? 0) > 60)
+		return fn();   // let the scenario's checks fail honestly
+
+	uloop.timer(50, () => rb_when_ready(modem, fn, (tries ?? 0) + 1));
+}
+
+let rb_a = {};
+let rb_a_ssp = ssp_stateful();
+
+scenario('RAT back-off: verdict on a registered modem', {
+	handlers: base_handlers(rb_a_ssp.handlers),
+	recovery: { fx: fakefx.create(), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_a.ready = modem.state;
+			rb_nr_rejects(mock, modem, 3);
+			uloop.timer(500, () => finish());
+		});
+	},
+	guard_ms: 6000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_a.ready, 'READY', 'rb verdict: the rejects arrived on a READY modem');
+	eq(rb_masks(mock), [ [ RB_LTE, 1 ] ], 'rb verdict: nr5g out of the live mask, permanent');
+	eq(rb_opmodes(mock), [ 0, 1, 0 ], 'rb verdict: the radio cycled low_power -> online');
+	eq(rb_a_ssp.st.mask, RB_LTE, 'rb verdict: the modem runs the mask');
+	eq([ modem.ratb.active(), modem.ratb.view()?.state, modem.ratb.view()?.probe_in, modem.ratb.need_apply ],
+		[ true, 'off', 86400, false ], 'rb verdict: in force, the apply done');
+	eq(modem.ratb.view()?.plmns['242/02'].total, 3, 'rb verdict: three rejects on 242/02');
+	eq(modem.ratb.view()?.mask_refused, 0, 'rb verdict: no refused write');
+	eq(modem._nr5g_blocker == null || match(sprintf('%s', modem._nr5g_blocker), /RAT back-off/), true,
+		'rb verdict: when 5G is missing, the blocker names the back-off');
+});
+
+// the file: written through the recovery's fx, under /etc by default
+scenario('RAT back-off: the record is persisted', {
+	handlers: base_handlers(ssp_stateful().handlers),
+	recovery: { fx: fakefx.create(), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_nr_rejects(mock, modem, 3);
+			uloop.timer(300, () => finish());
+		});
+	},
+	guard_ms: 6000,
+}, '__never__', (modem, mock, events) => {
+	let fx = modem.ratb.fx;
+	let f = json(fx.read(RB_PATH));
+
+	eq(f.cards[RB_ICCID].state, 'off', 'rb file: state off for the card');
+	eq(f.cards[RB_ICCID].probe_at, 1700000000 + 86400, 'rb file: the probe time');
+	eq(length(fx.matching('mkdir ' + replace(RB_PATH, /\/[^\/]*$/, ''))), 1, 'rb file: the directory is made before the write');
+});
+
+// a record on disk is in force at bring-up, before the first registration
+let rb_b_ssp = ssp_stateful();
+
+scenario('RAT back-off: at bring-up, before registration', {
+	handlers: base_handlers(rb_b_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(1700000000)) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+}, 'registered', (modem, mock, events) => {
+	eq(rb_masks(mock), [ [ RB_LTE, 1 ] ], 'rb bring-up: the mask without nr5g written at init');
+	eq(rb_b_ssp.st.mask, RB_LTE, 'rb bring-up: the modem runs it');
+	ok(rb_first(mock, 'SET_SYSTEM_SELECTION_PREFERENCE') < rb_first(mock, 'REGISTER_INDICATIONS'),
+		'rb bring-up: written before the NAS indications are armed (the first search)');
+	eq([ modem.ratb.active(), modem.ratb.iccid ], [ true, RB_ICCID ], 'rb bring-up: the card selected from its ICCID');
+	eq(length(filter(modem.config_warnings ?? [], (w) => w.check == 'mode_preference' || w.check == 'rat_backoff')), 0,
+		'rb bring-up: validate compares against the effective mask — no false warning');
+	eq(modem.ratb.view()?.plmns['242/02'].total, 3, 'rb bring-up: the tallies came with the record');
+});
+
+// the write refused: validate names it, nothing loops
+scenario('RAT back-off: a refused write is reported', {
+	handlers: base_handlers(ssp_stateful(3).handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(1700000000)) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+}, 'registered', (modem, mock, events) => {
+	eq(length(filter(modem.config_warnings ?? [], (w) => w.check == 'rat_backoff' &&
+		match(w.message, /still allows it/))), 1, 'rb refused: validate reports the modem still allowing nr5g');
+});
+
+// the probe: due, started from a registered modem, passed — the card is cleared
+let rb_c = {};
+let rb_c_ssp = ssp_stateful();
+let rb_c_now = 1700000000;
+
+scenario('RAT back-off: probe passed', {
+	handlers: base_handlers(rb_c_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(rb_c_now, { probe_at: rb_c_now + 100 })) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => rb_c_now },
+	config: { rat_backoff_probe: '300' },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_c_now += 101;
+			modem._ratb_tick();   // due: the probe starts, nr5g back on with a cycle
+			uloop.timer(400, () => {
+				rb_c.mid = modem.ratb.view();
+				rb_c_now += 301;
+				modem._ratb_tick();   // the window ended without a reject
+				uloop.timer(300, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_masks(mock), [ [ RB_LTE, 1 ], [ RB_LTE | RB_NR, 1 ] ], 'rb probe: the mask without, then with nr5g — no third write');
+	eq(rb_opmodes(mock), [ 0, 1, 0 ], 'rb probe: one radio cycle (the probe start), none at the pass');
+	eq([ rb_c.mid?.state, rb_c.mid?.probing_for ], [ 'probing', 300 ], 'rb probe: the window ran');
+	eq([ modem.ratb.active(), modem.ratb.view() ], [ false, null ], 'rb probe passed: the card is cleared');
+	eq(keys(json(modem.ratb.fx.read(RB_PATH)).cards), [], 'rb probe passed: the file has no record');
+	eq(rb_c_ssp.st.mask, RB_LTE | RB_NR, 'rb probe passed: nr5g stays in the mask');
+});
+
+// the probe failed: nr5g off again, the next probe twice as far out
+let rb_d = {};
+let rb_d_ssp = ssp_stateful();
+let rb_d_now = 1700000000;
+
+scenario('RAT back-off: probe failed', {
+	handlers: base_handlers(rb_d_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(rb_d_now, { probe_at: rb_d_now + 100 })) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => rb_d_now },
+	config: { rat_backoff_interval: '60' },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_d_now += 101;
+			modem._ratb_tick();
+			uloop.timer(300, () => {
+				rb_nr_rejects(mock, modem, 3);   // the network still refuses 5G
+				uloop.timer(400, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_masks(mock), [ [ RB_LTE, 1 ], [ RB_LTE | RB_NR, 1 ], [ RB_LTE, 1 ] ],
+		'rb probe failed: off, on for the probe, off again');
+	eq([ modem.ratb.view()?.state, modem.ratb.view()?.failed_probes, modem.ratb.view()?.probe_in, modem.ratb.need_apply ],
+		[ 'off', 1, 120, false ], 'rb probe failed: one failure, the interval doubled (60 s x 2)');
+	eq(rb_d_ssp.st.mask, RB_LTE, 'rb probe failed: the modem runs the mask without nr5g');
+});
+
+// a probe interrupted by a bring-up is abandoned (= failed), never resumed
+let rb_e = {};
+let rb_e_ssp = ssp_stateful();
+let rb_e_now = 1700000000;
+
+scenario('RAT back-off: probe abandoned by a bring-up', {
+	handlers: base_handlers(rb_e_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(rb_e_now, { probe_at: rb_e_now + 100 })) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => rb_e_now },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_e_now += 101;
+			modem._ratb_tick();
+			uloop.timer(300, () => {
+				rb_e.mid = modem.ratb.view()?.state;
+				modem.ratb.select(modem.info.iccid);   // what step_identity does at the next init
+				uloop.timer(100, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_e.mid, 'probing', 'rb abandoned: the probe was running');
+	eq([ modem.ratb.view()?.state, modem.ratb.view()?.failed_probes, modem.ratb.need_apply ],
+		[ 'off', 1, true ], 'rb abandoned: the bring-up reads it as a failed probe and applies the safe mask');
+});
+
+// the probe's "nr5g on" refused: the window must not run and pass for the
+// wrong reason — abandoned, the safe mask re-applied on the next tick
+let rb_g = {};
+let rb_g_ssp = ssp_stateful();
+let rb_g_now = 1700000000;
+
+let rb_g_set = rb_g_ssp.handlers.SET_SYSTEM_SELECTION_PREFERENCE;
+
+rb_g_ssp.handlers.SET_SYSTEM_SELECTION_PREFERENCE = (args) => {
+	if (args.mode_preference & RB_NR)
+		return { __error: 26 };   // the off-write passes, the on-write is refused
+
+	return rb_g_set(args);
+};
+
+scenario('RAT back-off: probe whose on-write is refused', {
+	handlers: base_handlers(rb_g_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(rb_g_now, { probe_at: rb_g_now + 100 })) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => rb_g_now },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_g_now += 101;
+			modem._ratb_tick();   // the probe starts; its write is refused
+			uloop.timer(300, () => {
+				modem._ratb_tick();   // the retry: the off mask is already on — nothing to do
+				uloop.timer(100, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(map(mock.calls_for('SET_SYSTEM_SELECTION_PREFERENCE'), (c) => c.args.mode_preference), [ RB_LTE, RB_LTE | RB_NR ],
+		'rb refused probe: the off mask at init, the on mask refused');
+	eq([ modem.ratb.view()?.state, modem.ratb.view()?.failed_probes, modem.ratb.need_apply, modem._ratb_busy ],
+		[ 'off', 1, false, false ], 'rb refused probe: abandoned (a failure), nothing pending');
+	eq(rb_opmodes(mock), [ 0 ], 'rb refused probe: no radio cycle');
+});
+
+// a deferred-apply firmware: no live apply and no probe (the bring-up's own
+// write is what puts the back-off in force there)
+let rb_h = {};
+let rb_h_now = 1700000000;
+
+scenario('RAT back-off: deferred-apply firmware', {
+	handlers: base_handlers({
+		GET_MODEL: { model: 'SLM750' },
+		GET_SYSTEM_SELECTION_PREFERENCE: () => ({ mode_preference: RB_LTE | RB_NR, network_selection: 1 }),
+		SET_SYSTEM_SELECTION_PREFERENCE: () => ({ __error: 26 }),
+	}),
+	recovery: { fx: fakefx.create(), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => rb_h_now },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			rb_nr_rejects(mock, modem, 3);   // the verdict
+			uloop.timer(200, () => {
+				rb_h.after = modem.ratb.view();
+				modem._ratb_tick();
+				uloop.timer(100, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_masks(mock), [], 'rb deferred: nothing written live');
+	eq([ rb_h.after?.state, modem.ratb.need_apply ], [ 'off', false ], 'rb deferred: the verdict stands, nothing pending');
+	eq(length(mock.calls_for('SET_OPERATING_MODE')), 1, 'rb deferred: no radio cycle');
+});
+
+// the admin's reset: the record goes and the configured modes come back at once
+let rb_f = {};
+let rb_f_ssp = ssp_stateful();
+
+scenario('RAT back-off: reset', {
+	handlers: base_handlers(rb_f_ssp.handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(1700000000)) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+	setup: (mock, modem, finish) => {
+		rb_when_ready(modem, () => {
+			modem.rat_backoff_reset((err, res) => {
+				rb_f.res = [ err, res ];
+				uloop.timer(300, () => finish());
+			});
+		});
+	},
+	guard_ms: 8000,
+}, '__never__', (modem, mock, events) => {
+	eq(rb_masks(mock), [ [ RB_LTE, 1 ], [ RB_LTE | RB_NR, 1 ] ], 'rb reset: nr5g back in the mask');
+	eq(rb_f.res, [ null, { reset: true, mask: RB_LTE | RB_NR, reattached: true } ], 'rb reset: the apply\'s answer');
+	eq([ modem.ratb.active(), keys(json(modem.ratb.fx.read(RB_PATH)).cards) ], [ false, [] ], 'rb reset: no record left');
+});
+
+// switched off by config: no record object at all
+scenario('RAT back-off: switched off', {
+	handlers: base_handlers(ssp_stateful().handlers),
+	recovery: { fx: fakefx.create({ files: { [RB_PATH]: sprintf('%J', rb_record(1700000000)) } }), state_dir: '/state' },
+	rat_backoff: { path: RB_PATH, now: () => 1700000000 },
+	config: { rat_backoff: '0' },
+}, 'registered', (modem, mock, events) => {
+	eq(modem.ratb, null, 'rb off: no record object');
+	eq(rb_masks(mock), [], 'rb off: nothing written at init');
+});
 
 run_next();
 // --- 16: FCC-RF-locked modem — auto unlock chain ------------------------------

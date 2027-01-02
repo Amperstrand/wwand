@@ -1202,3 +1202,20 @@ enough reads a v1 answer's DataBuffer there: an ME906s (no MBIMEx) gave
 0x00360032 — UTF-16 "2", "6", the start of its provider id "26202". The fixed
 part ends where the lowest referenced offset begins, and `codec/mbim.uc
 decode_info` now reads every field past that point as absent.
+
+## A hole that closes itself never reaches the recovery ladder
+**And "registered when the reject arrived" does not mean "no hole".**
+The ladder counts connection attempts (`recovery.uc on_attempt`, fed by
+`daemon.uc note_connect_failure`), and that call is skipped for a modem that
+is not READY — "no service isn't a fault the ladder fixes". A network that
+refuses NR5G for the card, on a firmware that answers each refusal by
+dropping LTE too (RG502Q-EA, 242/02, 5GMM cause 9/27: `connection lost: EMM
+detached`, `up` 3–13 s later, 36 times in 14 h, bench log 2026-12-30), is
+therefore invisible to it: every hole closes before anything counts, the
+modem is never READY while it is kicked, and `status` shows a healthy
+session. The reject indication itself arrives **while the modem is still
+registered** — the serving-system change that takes LTE down comes after it
+(`modem.uc step_register` on `last_reject`, and `_on_network_reject`'s
+"the CS half of a combined attach" return) — so "it was registered at the
+time" is not evidence that nothing was lost. The fix counts rejects, not
+attempts (`rat_backoff.uc`, fed before that return).
