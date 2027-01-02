@@ -316,6 +316,15 @@ export function modem_defaults(over)
 		sim_slot: 0,
 		stats_interval: 60,
 		auto_correct_config: false,   // gated runtime auto-correction (default off)
+		// reject-aware RAT back-off per SIM (rat_backoff.uc): '0' switches it
+		// off; the rest is the policy, in seconds
+		rat_backoff: true,
+		rat_backoff_rejects: 3,       // NR5G rejects within the window that make the verdict
+		rat_backoff_window: 600,
+		rat_backoff_probe: 300,       // s with nr5g back on
+		rat_backoff_interval: 86400,  // verdict to first probe; doubles per failed probe
+		rat_backoff_max: 604800,      // the doubled interval's ceiling
+		rat_backoff_probes: 3,        // consecutive failed probes until none
 		...(over ?? {}),
 	};
 };
@@ -451,6 +460,9 @@ const MODEM_KNOWN_OPTS = [ 'protocol', 'device', 'netdev', 'path', 'usb_path', '
 	'zero_rx_timeout', 'tx_stall_timeout', 'bearer_poll_count', 'lock_4g', 'lock_5g', 'lock_persist', 'sim_slot',
 	// anchor steering (steering.uc)
 	'anchor_steering', 'steer_rsrp_min', 'steer_scan_interval', 'steer_networks',
+	// reject-aware RAT back-off per SIM (rat_backoff.uc)
+	'rat_backoff', 'rat_backoff_rejects', 'rat_backoff_window', 'rat_backoff_probe',
+	'rat_backoff_interval', 'rat_backoff_max', 'rat_backoff_probes',
 	'stats_interval', 'auto_correct_config', 'plmn_list',
 	// Cell Broadcast (sms_rx.uc): on/off, and which message identifiers
 	'cell_broadcast', 'cb_channels',
@@ -699,6 +711,13 @@ function modem_from_section(s, warnings)
 		sim_slot: num_opt(s.sim_slot, 0, 'sim_slot', warnings),
 		stats_interval: num_opt(s.stats_interval, 60, 'stats_interval', warnings),
 		auto_correct_config: bool_opt(s.auto_correct_config, false),
+		rat_backoff: bool_opt(s.rat_backoff, true),
+		rat_backoff_rejects: num_opt(s.rat_backoff_rejects, 3, 'rat_backoff_rejects', warnings),
+		rat_backoff_window: num_opt(s.rat_backoff_window, 600, 'rat_backoff_window', warnings),
+		rat_backoff_probe: num_opt(s.rat_backoff_probe, 300, 'rat_backoff_probe', warnings),
+		rat_backoff_interval: num_opt(s.rat_backoff_interval, 86400, 'rat_backoff_interval', warnings),
+		rat_backoff_max: num_opt(s.rat_backoff_max, 604800, 'rat_backoff_max', warnings),
+		rat_backoff_probes: num_opt(s.rat_backoff_probes, 3, 'rat_backoff_probes', warnings),
 		// optional named user-PLMN list to restore before radio-on (wwand_plmnlist)
 		plmn_list: (s.plmn_list != null && s.plmn_list != '') ? s.plmn_list : null,
 		plmn_restore: null,   // resolved from plmn_list at the end of parse()

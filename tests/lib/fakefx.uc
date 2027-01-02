@@ -35,6 +35,12 @@ export function create(opts)
 		return self.present[path] == true || self.files[path] != null;
 	};
 
+	self.mkdir = function(path) {
+		push(self.actions, sprintf('mkdir %s', path));
+		self.dirs[path] = [];
+		return true;
+	};
+
 	self.write = function(path, data) {
 		push(self.actions, sprintf('write %s %s', path, trim(data)));
 		self.files[path] = data;

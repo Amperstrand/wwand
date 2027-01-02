@@ -632,6 +632,14 @@ config wwand_modem 'm0'
 	option steer_scan_interval '21600' # s between steering cell scans (min 600)
 	option steer_networks 'registered' # 'allowed': a card that may use several networks (GDSP and
 	                                 #    other global roaming SIMs) may be moved to another one
+	option rat_backoff '1'            # reject-aware RAT back-off per SIM (see "RAT back-off");
+	                                 #    '0' switches it off
+	option rat_backoff_rejects '3'    # NR5G rejects within the window that make the verdict (1-100)
+	option rat_backoff_window '600'   # s that window lasts (10-86400)
+	option rat_backoff_probe '300'    # s with nr5g back on when the verdict is probed (10-3600)
+	option rat_backoff_interval '86400' # verdict to first probe; doubles per failed probe (60-30 d)
+	option rat_backoff_max '604800'   # ceiling of that doubled interval (60-30 d)
+	option rat_backoff_probes '3'     # consecutive failed probes until none at all (1-10)
 	list band_lte '3'                # LTE bands, one per line — Fibocom FM350/FM150 only (see below)
 	list band_lte '20'
 	list band_nr '78'                # NR bands, one list for SA and NSA alike
@@ -1605,6 +1613,88 @@ HW-tested 2026-11-08): `umts,lte` is written and held, but every order naming
 Its native Register State set does not change the order either; on that
 firmware the order is not wwand's to set.
 
+### RAT back-off: a SIM the network refuses 5G for
+
+Some subscriptions get no 5G on a visited network, and the modem does not
+simply stay on LTE: it keeps trying NR5G, the network refuses it, and some
+firmwares answer each refusal by dropping LTE too — on a Quectel RG502Q-EA
+with a Norwegian SIM on 242/02, 5GMM cause 9 (*UE identity cannot be derived*)
+and 27 (*N1 mode not allowed*), `connection lost: EMM detached` and `up`
+again 3–13 s later, 36 times in 14 h (bench log, 2026-12-30). The recovery
+ladder never sees it: the modem is not READY while it happens, and a hole
+that closes itself is not a failed connection attempt.
+
+**The verdict.** QMI NAS *Network Reject Indication* (0x0068, libqmi 1.38)
+with radio interface NR5G and a **permanent** 3GPP cause (2, 3, 6, 7, 8, 9,
+11, 14, 25, 26, 27: the card, the modem or the subscription is what the
+network refuses) counts, per **card** (ICCID) and per **PLMN**. Transient
+causes (15 *no suitable cells*, 17 *network failure*, …) do not: those are
+the ladder's business. `rat_backoff_rejects` (3) within `rat_backoff_window`
+(600 s) on one PLMN is the verdict: **nr5g goes out of the modem's mode mask
+for that card** — nothing else changes, LTE stays, and `option rat_order`
+is not touched. A modem already off NR5G that is refused NR5G again is not
+cycled; the count is reported as `mask_refused` (the write did not take, or
+the firmware ignores the mask — nothing here can fix that).
+
+**How it is applied.** Exactly the way the settings editor changes the RAT
+(*Idempotent sets*): the connected sessions are stopped, the system
+selection preference is written (`mode_preference`, permanent), the radio
+cycles low power → online, and the daemon's reconnect brings the sessions
+back — once, instead of a hole every 31–96 s. Read before write: a modem
+already on the mask is left alone. The mask is the configured `modes` minus
+nr5g; with `option modes` unset it is what the modem runs minus nr5g (a
+modem that allows NR5G only is left alone and logged). With nothing
+configured, the restore at the end puts back the bit that was taken.
+
+**At bring-up** the same mask is written at the step that writes `option
+modes` (after the SIM is known, before the first registration attempt), so
+a reboot does not buy the holes back: the record is kept per card in
+`/etc/wwand/rat_backoff.json` (atomic write; the directory is made at
+runtime), and it survives reboots and modem resets. A different card starts
+with a clean record; the verdict is in force wherever the card is — also on
+another PLMN, since the PLMN is unknown until the modem registers.
+
+**The probe.** After `rat_backoff_interval` (24 h) NR5G is switched back on
+for `rat_backoff_probe` (300 s) — starting only from a registered, READY
+modem — and watched: no verdict in the window is a **pass** and the card is
+cleared; a verdict count mid-probe is a **fail**, and the next probe is
+twice as far out (`rat_backoff_max`, 7 d, is the ceiling); after
+`rat_backoff_probes` (3) consecutive failures there is no probe until an
+admin reset or another card. A probe interrupted by a re-init or by a
+registration lost for more than 60 s is **abandoned**, which counts as a
+failure (the bring-up then applies the safe mask). A failed probe costs two
+radio cycles (on, off) plus the holes it took to count: that is the price
+of asking, and the schedule is what bounds it. All times are wall-clock
+(`time()`, NITZ-set); a clock that is behind the record (no RTC yet) reads
+as *not due*.
+
+- **Config:** the `rat_backoff_*` options above, on the modem. Defaults: on.
+- **Status:** `rat_backoff` on the modem entry (`wwandctl status`, LuCI):
+  `state` (`off`, `probing`, or null while only counting), `since`,
+  `probe_at` / `probe_in` (when the next probe is due; `exhausted` after the
+  last failed one), `failed_probes`, `probing_for`, `plmns` — the tallies
+  per network (`rejects` in the window, `total`, `causes`, `window_left`) —
+  `last_verdict`, `cell` (the serving cells at the verdict), `mask_refused`,
+  `policy`. null when the card has no record. The 5G blocker (`nr5g.blocker`)
+  names the back-off while it is in force, and config validation compares
+  against the **effective** mask, so it neither warns about the back-off nor
+  auto-corrects it away; a modem still allowing NR5G against a record is the
+  `rat_backoff` warning.
+- **Reset:** `ubus call wwand modem_rat_backoff '{"modem":"m0","op":"reset"}'`
+  (write ACL) — the record goes and the configured modes are applied at once
+  (sessions released, radio cycle; the result carries `mask`, `reattached`,
+  `busy`). Without `op` it is a read: `{ rat_backoff }`.
+- **Logs:** `RAT back-off:` at notice — the verdict (with the tally and the
+  next probe), a probe started, passed, failed or abandoned, the reset.
+
+QMI only (native and the QMI-over-MBIM/QRTR hubs): MBIM and NCM deliver no
+NAS reject indication. On a `settings_deferred` firmware (MeiG SLM7xx) the
+live write is skipped — it would wait for the reset it asks for — and the
+bring-up's write is what puts the back-off in force at the next one. Not
+yet measured on hardware (2026-01-01): the bench run on the RG502Q-EA is
+the next step; the reject pattern and the holes are from the bench log, the
+mask path is the one the settings editor has used since v1.8.
+
 ### FCC-locked laptop modem
 
 If a Lenovo/Dell/HP-SKU modem stays in low power (no RF), set
@@ -2348,7 +2438,7 @@ every method to it.
 
 | Method | Arguments | Description |
 |---|---|---|
-| `status` / `modem_list` | — | modems (state, identity, registration, `registration_detail`, counters, `control_note`, `apdu_backend`, `at2_released` — the secondary AT port left to external tools, `tx_stall` — `{ netdev, timeouts, stalled_s }`: the kernel's transmit watchdog on the data netdev (`/sys/class/net/<dev>/queues/tx-*/tx_timeout`, read on the daemon's 10 s tick; a stall ends when `tx_packets` moves again), `timeouts` counted since wwand began watching this modem, `stalled_s` how long the queue has been stuck or null while it moves (see `option tx_stall_timeout`), `bus` — the bus the control device hangs on, read when the modem binds: `{ bus: 'usb', path }` or `{ bus: 'pci', bdf, driver, reset_method }` (`reset_method` is the PCI core's list; `acpi` in it means the firmware has an ACPI `_RST` for the device — see `modem_reset` for what its absence changes), `gps_port` — the modem's NMEA tty when its port table names one (read by wwand-gps when `option gnss` is set; see `modem_gps`), `diag_port` — the modem's DM/DIAG node, likewise resolved and never opened (see "The diag port"), `locks` — cell/frequency-lock read-back, `rat` — the current fine access technology incl. IoT/RedCap/NTN (`NB-IoT`/`LTE-M`/`5G-SA`/…, identified over AT where QMI/MBIM can't name it), `caps` — best-effort `{ rats, iot_modes, ntn }` capability summary, `fcc_lock` — the FCC/RF-lock probe read-back, `esim` — `{ eid, profiles }` once the `esim_ready` bring-up refresh ran, `remote_sim` — `{ supported, via \| reason }`: whether the modem can run on a remote SIM, from the services it lists itself (QMI UIM Remote, service 0x32, natively or over the QMI-over-MBIM passthrough); `supported: null` while not known yet — listed is not switched on, see `wwandctl rsim MODEM switch`; on a Quectel that does NOT list it, the daemon reads the firmware switch once (EFS `uim_remote_service_enable`, read by the modem at boot) and adds `switch: 'off' | 'unset' | 'on'` with a reason naming the remedy (switch on + modem reset), since there "not listed" usually means "switched off", `radio_held` — why a plugin holds the radio off (`<plugin>: <reason>`, null when nothing does; see "Radio hold" under Plugins), `radio_hold_error` — `cannot hold this modem (<why>)` when that hold cannot be honoured and the radio is in fact on, null otherwise, `steering` — anchor steering's `{ state, target, plmn, failed_rounds, since_s, reason, last_scan_s, next_scan_s, scan_source, cells, blocked }` while `anchor_steering 'auto'` runs, null otherwise; `state` is `idle`/`scanning`/`locking`/`locked`/`verified`/`releasing`/`backoff`) + contexts + `board` (detected profile, `profile_source` — the board file's path or `builtin`, power/reset capability) + `globals` (`hold_max_ms`, `log_level`, `datapaths`, and `install_mismatch` — `{ <package>: <version> }` for every package built from the wwand source (`version.uc` `SOURCE_PACKAGES`) installed at another version than `wwand` itself, null when they agree: a partial upgrade, which the feed's unversioned DEPENDS let through and which fails without a log line where the modules call each other; also logged at error level at start-up and shown by `wwandctl status`) |
+| `status` / `modem_list` | — | modems (state, identity, registration, `registration_detail`, counters, `control_note`, `apdu_backend`, `at2_released` — the secondary AT port left to external tools, `tx_stall` — `{ netdev, timeouts, stalled_s }`: the kernel's transmit watchdog on the data netdev (`/sys/class/net/<dev>/queues/tx-*/tx_timeout`, read on the daemon's 10 s tick; a stall ends when `tx_packets` moves again), `timeouts` counted since wwand began watching this modem, `stalled_s` how long the queue has been stuck or null while it moves (see `option tx_stall_timeout`), `bus` — the bus the control device hangs on, read when the modem binds: `{ bus: 'usb', path }` or `{ bus: 'pci', bdf, driver, reset_method }` (`reset_method` is the PCI core's list; `acpi` in it means the firmware has an ACPI `_RST` for the device — see `modem_reset` for what its absence changes), `gps_port` — the modem's NMEA tty when its port table names one (read by wwand-gps when `option gnss` is set; see `modem_gps`), `diag_port` — the modem's DM/DIAG node, likewise resolved and never opened (see "The diag port"), `locks` — cell/frequency-lock read-back, `rat` — the current fine access technology incl. IoT/RedCap/NTN (`NB-IoT`/`LTE-M`/`5G-SA`/…, identified over AT where QMI/MBIM can't name it), `caps` — best-effort `{ rats, iot_modes, ntn }` capability summary, `fcc_lock` — the FCC/RF-lock probe read-back, `esim` — `{ eid, profiles }` once the `esim_ready` bring-up refresh ran, `remote_sim` — `{ supported, via \| reason }`: whether the modem can run on a remote SIM, from the services it lists itself (QMI UIM Remote, service 0x32, natively or over the QMI-over-MBIM passthrough); `supported: null` while not known yet — listed is not switched on, see `wwandctl rsim MODEM switch`; on a Quectel that does NOT list it, the daemon reads the firmware switch once (EFS `uim_remote_service_enable`, read by the modem at boot) and adds `switch: 'off' | 'unset' | 'on'` with a reason naming the remedy (switch on + modem reset), since there "not listed" usually means "switched off", `radio_held` — why a plugin holds the radio off (`<plugin>: <reason>`, null when nothing does; see "Radio hold" under Plugins), `radio_hold_error` — `cannot hold this modem (<why>)` when that hold cannot be honoured and the radio is in fact on, null otherwise, `steering` — anchor steering's `{ state, target, plmn, failed_rounds, since_s, reason, last_scan_s, next_scan_s, scan_source, cells, blocked }` while `anchor_steering 'auto'` runs, null otherwise; `state` is `idle`/`scanning`/`locking`/`locked`/`verified`/`releasing`/`backoff`, `rat_backoff` — the reject-aware RAT back-off's record for the card in the modem (`{ state, since, probe_at, probe_in, exhausted, failed_probes, probing_for, plmns, last_verdict, cell, mask_refused, policy }`; null without a record — see *RAT back-off*)) + contexts + `board` (detected profile, `profile_source` — the board file's path or `builtin`, power/reset capability) + `globals` (`hold_max_ms`, `log_level`, `datapaths`, and `install_mismatch` — `{ <package>: <version> }` for every package built from the wwand source (`version.uc` `SOURCE_PACKAGES`) installed at another version than `wwand` itself, null when they agree: a partial upgrade, which the feed's unversioned DEPENDS let through and which fails without a log line where the modules call each other; also logged at error level at start-up and shown by `wwandctl status`) |
 | `reload` | — | re-read UCI and apply the **diff** — only changed/added/removed modems and contexts are touched (idempotent; see *Idempotent reload*) |
 | `set_log_level` | `level` | change the log level at runtime |
 | `hotplug` | `action`, `device` | device add/remove (from the hotplug script) |
@@ -2398,6 +2488,7 @@ every method to it.
 | `modem_repower` | `modem?` | hardware repower: pulse the modem `reset_gpio` (or, single-modem only, the board default), else power-cycle the modem USB power (also single-modem only — on a multi-modem box the board lines would hit the wrong hardware: error `multi_modem_needs_reset_gpio`). Same path as the recovery ladder; recovers a hung / vanished modem |
 | `modem_set_protocol` | `modem`, `protocol` | switch the control protocol (`qmi` ⇄ `mbim`); the modem resets |
 | `modem_reattach` | `modem` | detach/re-attach at the registration level (QMI DMS low-power→online, MBIM radio off→on, `AT+COPS=2`→`0` fallback) without a full modem reset (write ACL). **The connected PDN sessions are stopped first** (WDS STOP_NETWORK / MBIM deactivate / CGACT=0) and only then is the modem detached — not cut by the detach underneath them; the daemon holds its own reconnect off for the whole cycle. Afterwards the AT path re-dials them directly (COPS=0 answers once registered; the T700's data path does not survive the cycle anyway), the QMI/MBIM path hands them to the daemon's reconnect, which waits for the re-registration. Result adds `contexts_released` (backend) / `contexts_bounced` (AT) and `contexts_failed`. The daemon's own radio cycle after an unanswered dial, and the recovery ladder's opmode-cycle rung (all backends), take the same way |
+| `modem_rat_backoff` | `modem`, `op?` | the reject-aware RAT back-off's record for the card in the modem (`{ rat_backoff }`, the status shape — see *RAT back-off*), and with `op: 'reset'` (write ACL) the admin's word against it: the record is cleared and the configured network modes applied at once, the way a RAT change is (the sessions stop, the preference is written, the radio cycles); the result adds `reset: true` and what that apply answers — `mask`, `reattached`, `unchanged`, or `busy` while another radio cycle runs (the tick retries on its own). QMI only: `unsupported_on_backend` elsewhere |
 | `modem_detach` | `modem` | operator detach, radio on (write ACL): the connected PDN sessions end first (down reason `admin`), then the PS detach — QMI NAS Attach Detach (0x0023, action 2), MBIM `PACKET_SERVICE` set detach, `AT+CGATT=0` on an AT-only modem. The modem **stays detached** until `modem_attach`: the registration loss reads as intended (like a parked radio, no re-registration, no recovery ladder), the daemon does not redial, and an `ifup` is refused with `detached` (netifd shows `DETACHED`; the setup fails once and netifd does not re-run it — the daemon brings the interface up after `modem_attach`). The mark lives on the modem object: a modem reset or re-enumeration ends it together with the detach (the modem attaches on its own, as after any start). A daemon restart forgets only the mark — the modem itself stays PS-detached (the QMI init sends no attach; MBIM's bring-up attaches), so attach before restarting wwand. Status: `detached: true`. Result: `via`, `contexts_released`, `contexts_failed` |
 | `modem_attach` | `modem` | PS attach (QMI action 1, MBIM attach, `AT+CGATT=1`), clears `detached` and hands the interfaces that still want a connection to the reconnect. Attaching an attached modem is the modem's no-op (`unchanged: true` on QMI NO_EFFECT) |
 | `modem_datapath` | `modem` | datapath diagnostics: driver/protocol, mux channels, aggregation state, netdev counters |

@@ -2376,14 +2376,19 @@ export function apply_nr5g_mode(self, nas, log, cb)
 // messages except `disabled` (codec/schema/nas.uc, HW-measured).
 const NR5G_DISABLED_NAMES = [ 'none', 'sa', 'nsa' ];
 
-// nr5g_blocker(st, dsd, modes): the one thing that keeps an LTE link off 5G
-// NSA although the cell offers it, as a sentence, or null. Null while 5G is
-// up, while the cell offers no anchor (nothing to explain), and when the
-// configured modes leave 5G out — that is the operator's choice. Pure.
-export function nr5g_blocker(st, dsd, modes)
+// nr5g_blocker(st, dsd, modes, backed): the one thing that keeps an LTE link
+// off 5G NSA although the cell offers it, as a sentence, or null. Null while
+// 5G is up, while the cell offers no anchor (nothing to explain), and when
+// the configured modes leave 5G out — that is the operator's choice. `backed`:
+// the RAT back-off has nr5g off for the card (rat_backoff.uc) — named before
+// the modem's own facts, since it is the one that applies. Pure.
+export function nr5g_blocker(st, dsd, modes, backed)
 {
 	if (!st?.nsa_available || dsd?.nr)
 		return null;
+
+	if (backed)
+		return 'NR5G is switched off for this SIM: the network kept refusing its 5G registration (RAT back-off, see status rat_backoff)';
 
 	// 'all' names no technology and includes NR (qmi_backend.parse_modes)
 	if (modes && modes != 'all' && !match(modes, /nr5g/))
@@ -2466,7 +2471,7 @@ export function collect_nr5g(self, nas, log, cb)
 
 				self.nr5g_state = st;
 
-				let why = nr5g_blocker(st, self.dsd_status, self.config?.modes);
+				let why = nr5g_blocker(st, self.dsd_status, self.config?.modes, self.ratb?.active() ?? false);
 
 				if (why != self._nr5g_blocker) {
 					if (why)

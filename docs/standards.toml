@@ -557,3 +557,19 @@ code = "src-ucode/ubus.uc, wwandctl.uc"
     review = "R2"
     result = "all 49 methods declare it as a string (now a test); every LuCI call granted, every grant exists; wwandctl select and the LuCI MNC width fixed"
     open = ""
+
+[[component]]
+name = "RAT back-off"
+code = "src-ucode/rat_backoff.uc, modem.uc _on_network_reject / _ratb_reject, modem_init_qmi.uc step_confnet_modes"
+  [[component.standard]]
+  name = "QMI NAS Network Reject Indication"
+  basis = "libqmi 1.38.0 data/qmi-service-nas.json (indication 0x0068, TLVs 0x01 radio interface, 0x02 service domain, 0x03 reject cause, 0x10 PLMN); the 0x12/0x14/0x15 TLVs beyond it are the vendor IDL table (docs/qmi-beyond-libqmi.md)"
+  sections = "which indication is counted (radio interface NR5G, permanent cause), and the PLMN it is attributed to"
+    [[component.standard.review]]
+    review = "tbd"
+  [[component.standard]]
+  name = "3GPP TS 24.008 EMM cause / TS 24.501 5GMM cause"
+  basis = "3GPP TS 24.008 (NAS EMM cause codes) and TS 24.501 (5GMM cause codes); the permanent set {2,3,6,7,8,9,11,14,25,26,27} versus the transient ones (3, 15, 17, 22, 32-38)"
+  sections = "rat_backoff.uc PERMANENT: which causes mean the card, the modem or the subscription is refused"
+    [[component.standard.review]]
+    review = "tbd"

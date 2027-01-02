@@ -671,7 +671,7 @@ export function create(opts)
 	// KEYED BY INTERFACE, NOT CARRIED ON THE ENTRY. The marker is evidence
 	// about an interface, and the context entry lives SHORTER than the
 	// interface. A config reload that cannot resolve an interface's modem
-	// produces no entry for it at all (config.uc:1159-1162 warns "references
+	// produces no entry for it at all (config.uc:1178-1181 warns "references
 	// unknown modem" and skips it), so a marker on the entry would have nothing
 	// to be carried over from. Re-adding the modem would then build a fresh
 	// entry with no marker, the status poll would see netifd's cleared
@@ -6491,6 +6491,7 @@ export function create(opts)
 			cell_layers: modem_common.cell_layers(entry.modem.cells, steering.reg_plmn(entry.modem),
 				entry.modem.nr5g_state),
 			steering: (entry._steer && entry._steer._for === entry.modem) ? entry._steer.status() : null,
+			rat_backoff: entry.modem.ratb?.view() ?? null,
 			dsd: entry.modem.dsd_status,
 			// Also on `status`, which is where both in-tree consumers look and
 			// where it belongs (it is a property of the modem, not of the
@@ -6734,7 +6735,7 @@ export function create(opts)
 				// a client the modem's teardown destroyed is released by that
 				// teardown, which pays this callback `cancelled` from inside
 				// its release loop while the client is still on the modem's
-				// list (modem.uc:2079-2089) — a release from here would send
+				// list (modem.uc:2333-2343) — a release from here would send
 				// a second RELEASE_CID for the same CID
 				if (!c.destroyed)
 					m.extra_release(c);

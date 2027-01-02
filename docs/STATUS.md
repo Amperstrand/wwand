@@ -1,7 +1,7 @@
 # wwand — current state
 
 _State of 2026-11-27: stable **v1.9.1** (tagged; feed stable pins it, not released yet — the last feed release 2026.11.16 is 1.9.0), main **v1.10.0-dev**.
-72 host suites, all green (`cd tests && sh run_tests.sh` — it prints the count,
+74 host suites, all green (`cd tests && sh run_tests.sh` — it prints the count,
 which moves too often to be worth repeating here)._
 
 This file describes **what is true now**. The dated log of how it got here is
@@ -11,6 +11,23 @@ state buried at the top invites reading a months-old entry as present tense.
 
 ## Open threads (2026-11-27) — where the next session picks up
 
+- **Reject-aware RAT back-off per SIM (2027-01-01, Amperstrand/wwand#3).** A
+  card the visited network refuses 5G for (RG502Q-EA on 242/02, 5GMM cause
+  9/27, 36 rejects in 14 h) cost LTE a 3–13 s hole per reject, and nothing
+  in wwand saw it: the ladder counts connection attempts, and a modem that
+  is not READY when it is kicked is skipped by `note_connect_failure`. Now
+  `rat_backoff.uc` counts permanent NR5G rejects per card and PLMN; three
+  within 10 minutes are the verdict, and nr5g goes out of the modem's
+  mode mask for that card — live (sessions released, preference written,
+  radio cycle, the settings editor's way) and at bring-up before the first
+  registration. The record lives in `/etc/wwand/rat_backoff.json`; a probe
+  puts nr5g back after 24 h for 5 min, doubling per failure, three failures
+  and then none until `modem_rat_backoff op=reset`. Status `rat_backoff`,
+  `nr5g.blocker` names it, validate compares against the effective mask.
+  Host-tested (test_rat_backoff + seven test_modem scenarios); QMI only.
+  **Not yet measured on hardware** — the bench run on the RG502Q-EA is the
+  next step (dogfood gated on the lte-retry lane's evidence,
+  conwrt-bench#244).
 - **The network's APN for a session dialled without one (2026-12-31,
   luci-app-wwand#19).** Under 5G SA there is no EPS attach, so the network's
   default DNN showed nowhere. Interfaces now carry `net_apn`, the APN the modem

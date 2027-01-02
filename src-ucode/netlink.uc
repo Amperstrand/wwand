@@ -266,6 +266,13 @@ export function default_fx(log)
 
 	self.readlink = (path) => fs.readlink(path);
 
+	// creates the directory and the ones above it that are missing; true
+	// when the directory exists afterwards (fs.mkdir is silent on EEXIST)
+	self.mkdir = (path) => {
+		fs.mkdir(path);
+		return fs.access(path, 'r');
+	};
+
 	self.write = (path, data) => {
 		let f = fs.open(path, 'w');
 

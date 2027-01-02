@@ -129,4 +129,8 @@ A **check** means the standard's text was read next to the code. *Basis* is what
 <tbody>
 <tr><td rowspan="1"><b>ubus / LuCI interface</b><br><code>src-ucode/ubus.uc, wwandctl.uc</code></td><td rowspan="1">OpenWrt rpcd / ubus conventions</td><td rowspan="1">uhttpd-mod-ubus (ubus_rpc_session injection), rpcd session.access (ACL), ucode lib/ubus.c (argument policy)</td><td rowspan="1">every LuCI-called method accepts ubus_rpc_session</td><td><a href="#r2">R2</a> 2026-09-29</td><td>all 49 methods declare it as a string (now a test); every LuCI call granted, every grant exists; wwandctl select and the LuCI MNC width fixed</td><td></td></tr>
 </tbody>
+<tbody>
+<tr><td rowspan="2"><b>RAT back-off</b><br><code>src-ucode/rat_backoff.uc, modem.uc _on_network_reject / _ratb_reject, modem_init_qmi.uc step_confnet_modes</code></td><td rowspan="1">QMI NAS Network Reject Indication</td><td rowspan="1">libqmi 1.38.0 data/qmi-service-nas.json (indication 0x0068, TLVs 0x01 radio interface, 0x02 service domain, 0x03 reject cause, 0x10 PLMN); the 0x12/0x14/0x15 TLVs beyond it are the vendor IDL table (docs/qmi-beyond-libqmi.md)</td><td rowspan="1">which indication is counted (radio interface NR5G, permanent cause), and the PLMN it is attributed to</td><td>tbd</td><td></td><td></td></tr>
+<tr><td rowspan="1">3GPP TS 24.008 EMM cause / TS 24.501 5GMM cause</td><td rowspan="1">3GPP TS 24.008 (NAS EMM cause codes) and TS 24.501 (5GMM cause codes); the permanent set {2,3,6,7,8,9,11,14,25,26,27} versus the transient ones (3, 15, 17, 22, 32-38)</td><td rowspan="1">rat_backoff.uc PERMANENT: which causes mean the card, the modem or the subscription is refused</td><td>tbd</td><td></td><td></td></tr>
+</tbody>
 </table>

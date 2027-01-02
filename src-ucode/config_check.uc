@@ -16,6 +16,7 @@ import * as modem_quirks from 'wwand.modem_quirks';
 import * as cell_lock from 'wwand.cell_lock';
 import * as nasmod from 'wwand.codec.schema.nas';
 import * as modem_common from 'wwand.modem_common';
+import * as rat_backoff from 'wwand.rat_backoff';
 
 // The acquisition-order checks over one GET_SYSTEM_SELECTION_PREFERENCE reply
 // `d`, as config_warnings entries: a configured `rat_order` the modem does not
@@ -255,7 +256,9 @@ export function validate(self, log, cb)
 		if (!length(fixable))
 			return done();
 
-		let mask = qmi_backend.parse_modes(self.config.modes);
+		// the RAT back-off in force narrows the configured mask (rat_backoff
+		// effective_mask); with nothing configured there is nothing to correct
+		let mask = rat_backoff.effective_mask(self.ratb, qmi_backend.parse_modes(self.config.modes), null);
 		let args = {};
 
 		if (mask != null)
@@ -356,17 +359,30 @@ export function validate(self, log, cb)
 			let live = (d.mode_preference != null) ? (d.mode_preference & nasmod.MODE_ALL) : null;
 
 			// RAT/mode: modem must allow exactly the configured RAT set
-			// ("all": the RATs it reports, modem_common.modes_hold)
-			if (want != null && live != null && !modem_common.modes_hold(self, want, live)) {
-				let extra = live & ~want & nasmod.MODE_ALL;
-				let missing = want & ~live & nasmod.MODE_ALL;
+			// ("all": the RATs it reports, modem_common.modes_hold) — minus
+			// nr5g while the RAT back-off is in force for the card
+			// (rat_backoff.effective_mask: the configured mask without it, or
+			// with nothing configured the modem's own without it)
+			let backed = self.ratb?.active() ?? false;
+			let eff = rat_backoff.effective_mask(self.ratb, want, live);
 
-				add('mode_preference', 'warn',
-					sprintf('modem RAT mask 0x%02x does not match configured modes "%s" (0x%02x)%s%s',
-						live, self.config.modes, want & nasmod.MODE_ALL,
-						extra ? sprintf('; modem also allows 0x%02x', extra) : '',
-						missing ? sprintf('; config also wants 0x%02x', missing) : ''),
-					want & nasmod.MODE_ALL, live);
+			if (eff != null && live != null && !modem_common.modes_hold(self, eff, live)) {
+				let extra = live & ~eff & nasmod.MODE_ALL;
+				let missing = eff & ~live & nasmod.MODE_ALL;
+
+				if (want == null)
+					add('rat_backoff', 'warn',
+						sprintf('RAT back-off: NR5G is switched off for this SIM but the modem still allows it (mask 0x%02x) — the mode write did not take',
+							live),
+						eff & nasmod.MODE_ALL, live);
+				else
+					add('mode_preference', 'warn',
+						sprintf('modem RAT mask 0x%02x does not match configured modes "%s" (0x%02x%s)%s%s',
+							live, self.config.modes, eff & nasmod.MODE_ALL,
+							backed ? ', nr5g backed off for this SIM' : '',
+							extra ? sprintf('; modem also allows 0x%02x', extra) : '',
+							missing ? sprintf('; config also wants 0x%02x', missing) : ''),
+						eff & nasmod.MODE_ALL, live);
 			}
 
 			// the init's own write of the order (modem_init_qmi
