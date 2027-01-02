@@ -314,6 +314,10 @@ conn_cli.defer('wwand', 'context_up', { interface: 'wan' }, (code, reply) => {
 		// the recovery hardware ladder is armed only after a successful
 		// exchange with the current protocol (recovery proven gate)
 		eq(st.modems.m0.proven, true, 'status: recovery gate proven after connect');
+		// the RAT back-off's record is a field of the modem entry even while
+		// there is none: a consumer reads `rat_backoff`, it does not look for it
+		eq('rat_backoff' in st.modems.m0, true, 'status: rat_backoff is a field (null without a record)');
+		eq(st.modems.m0.rat_backoff, null, 'status: rat_backoff null without a record');
 
 		// In-place model: a settings change and a transient drop NEVER tear the
 		// interface down — the daemon reconnects/renews in place. Only an admin

@@ -5717,6 +5717,9 @@ export function create(opts)
 					? { ...entry.modem.nr5g_state, blocker: entry.modem._nr5g_blocker ?? null } : null,
 				// anchor steering (steering.uc): null while it is off
 				steering: (entry._steer && entry._steer._for === entry.modem) ? entry._steer.status() : null,
+				// the reject-aware RAT back-off's record for the card in the
+				// modem (rat_backoff.uc view): null without a record
+				rat_backoff: entry.modem?.ratb?.view() ?? null,
 				// the modem's own thermal mitigation (QMI TMD): which parts of it
 				// are holding back and how far. `mitigated` is the one-bit answer
 				// to "is throughput down because the modem decided so".
